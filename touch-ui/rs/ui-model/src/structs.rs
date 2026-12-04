@@ -84,6 +84,9 @@ pub struct core_snapshot_t {
     pub ap5_ch: i32,
     #[serde(default)]
     pub ap5_width: i32,
+    /// the core's `charge` block (why charging is stopped, the limit); None = a core without it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge: Option<charge_t>,
 
     // SIM
     pub sim_state: String,
@@ -98,6 +101,11 @@ pub struct core_snapshot_t {
     /// `sim.dual` (global edition, manager docs/designs/dual-sim-global.md); None = one slot
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sim_dual: Option<sim_dual_t>,
+    /// The core's `cards` block (core 1.100.0+, manager docs/designs/dual-slot-removable.md §1):
+    /// one row per physical slot, two on a dual-slot unit; None = an older core, or a dual-slot
+    /// unit before its first read
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cards: Option<cards_t>,
     /// The core's `regress` block (incidents, core ≥ 1.45.0); None = a core without it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regress: Option<regress_t>,
@@ -512,6 +520,63 @@ pub struct tailscale_peer_t {
     pub tx: i64,
     pub hs_ago: i64,
     pub seen_ago: i64,
+}
+
+/// The card table: `source` "uim" (a dual-slot unit, read per slot) or "sim_info" (the
+/// single-slot unit's one row).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct cards_t {
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub slots: Vec<card_slot_t>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct card_slot_t {
+    #[serde(default)]
+    pub slot: i32,
+    #[serde(default)]
+    pub present: i32,
+    /// the USIM's state: ready, detected (not provisioned), locked, …, none
+    #[serde(default)]
+    pub app: String,
+    #[serde(default)]
+    pub provisioned: i32,
+    /// data | voice | standby | off
+    #[serde(default)]
+    pub role: String,
+    /// the card's identity: eid (an eUICC) | plain | pending | unknown | none
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub iccid_tail: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub eid_tail: String,
+}
+
+/// One eUICC's block on the eSIM page of a dual-slot unit: the card in `slot`, its list and
+/// where its read or switch stands.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct esim_card_t {
+    #[serde(default)]
+    pub slot: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub eid_tail: String,
+    /// the enabled profile's name, "-" none
+    #[serde(default)]
+    pub current: String,
+    /// the card's status line in the screen's language
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub ready: i32,
+    #[serde(default)]
+    pub loaded: i32,
+    #[serde(default)]
+    pub enabled_iccid: String,
+    #[serde(default)]
+    pub profiles: Vec<esim_profile_t>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -962,6 +1027,52 @@ fn minus_one() -> i32 {
 
 fn is_zero64(v: &i64) -> bool {
     *v == 0
+}
+
+/// The core's `charge` block, and the same fields of a charge-control reply
+/// (manager docs/designs/touch-battery-charging-core.md).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct charge_t {
+    /// the core runs the charge rules: 1, 0 (policies off: nothing restores on unplug), -1 unread
+    #[serde(default = "minus_one")]
+    pub owned: i32,
+    /// the core's answer: 1 plugged in, 0 not, -1 not known
+    #[serde(default = "minus_one")]
+    pub plugged: i32,
+    /// "none" / "stop" (③④'s ④) / "full_once" (③); "" unread
+    #[serde(default)]
+    pub ovr: String,
+    /// "unknown" / "unplugged" / "heat" / "manual" / "limit" / "other" / "full_once" / "none"
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub limit_enabled: i32,
+    #[serde(default)]
+    pub limit: i32,
+    #[serde(default)]
+    pub hysteresis: i32,
+}
+
+/// 电池与充电's last write (touch data::battery).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct charge_write_t {
+    /// data::battery W_*: 0 none (only `not_owner` or a held `reply`), 1 sent, 2 answered (the reply stands until
+    /// the block catches up), 3 no answer: waiting for the block, 4 failed, 5 not confirmed
+    pub state: i32,
+    /// data::battery IT_*: which control
+    pub item: i32,
+    /// switches: 1 on, 0 off; the limit level: the %
+    pub want: i32,
+    /// failed: core's reason ("" = none given: `http` says it)
+    pub why_zh: String,
+    pub why_en: String,
+    pub http: i32,
+    /// the last reply's state while the block is older than it (in any `state`): the page draws
+    /// this instead of the block
+    pub reply: Option<charge_t>,
+    /// the core said `not_owner`: only the direct stop, until the page is opened again
+    pub not_owner: i32,
 }
 
 /// One step of a load ladder result (`/api/ladder/result`).

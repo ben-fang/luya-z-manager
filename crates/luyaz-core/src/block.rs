@@ -123,6 +123,8 @@ pub fn phase1_blocks() -> Vec<BlockSpec> {
         BlockSpec::derived("sms", Box::new(OnChange)),
         // SIM 身份和状态（旧 `/state` 的 `sim` 对象），变了才发（2026-10-03）。
         BlockSpec::derived("sim", Box::new(OnChange)),
+        // 卡表（dual-slot-removable.md §1）：每个物理卡槽一行，变了才发
+        BlockSpec::derived("cards", Box::new(OnChange)),
         // E4 T13（V2-34）：写操作的界面数据，由事务引擎交（每轮一次 + 每次状态变化）。
         BlockSpec::derived("op", Box::new(OnChange)),
         BlockSpec::derived("advice", Box::new(OnChange)),
@@ -130,6 +132,8 @@ pub fn phase1_blocks() -> Vec<BlockSpec> {
         BlockSpec::derived("regress", Box::new(OnChange)),
         // 温控（docs/designs/thermal-care.md）：档位、温度、停充与 CHILL 请求，变了才发
         BlockSpec::derived("heat", Box::new(OnChange)),
+        // 充电状态和停充原因（docs/designs/touch-battery-charging-core.md）：每轮现算，变了才发
+        BlockSpec::derived("charge", Box::new(OnChange)),
         // 5G 信道守护（docs/designs/wifi-dfs-guard.md）：信道、频宽、DFS、接手中，变了才发
         // 守护平时每 300 秒才交一次：按 400 秒算过期（max_age = 3 倍），不按每轮
         BlockSpec {

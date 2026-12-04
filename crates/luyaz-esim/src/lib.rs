@@ -44,6 +44,26 @@
 //! thread behind a one-slot job, the same shape as the ShellCrash profile manager; clients poll
 //! `/api/esim/job`.
 
+/// A log line that cannot be written is dropped instead of panicking (std's `eprintln!` panics,
+/// and the core's device build aborts on any panic: a full /tmp stopped it on 10-26). Same as
+/// luyaz-core's `main.rs` (P-7); defined before every `mod`, so the whole crate uses it.
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($t:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), $($t)*);
+    }};
+}
+
+/// [`eprintln!`] without the newline.
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($t:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::write!(::std::io::stderr(), $($t)*);
+    }};
+}
+
 use std::{
     path::Path,
     process::{Command, Stdio},
@@ -254,6 +274,9 @@ pub struct Esim {
     host: Arc<Card>,
     list: Arc<Mutex<ListCache>>,
     receipts: Arc<Mutex<Receipts>>,
+    eids: Arc<Mutex<Eids>>,
+    /// When [`Esim::reread`] last power-cycled a slot (spacing, `REREAD_GAP`).
+    reread_at: Arc<Mutex<Option<Instant>>>,
 }
 
 /// The host with the card behind one lock (resilience audit R2): every lpac run
@@ -264,24 +287,155 @@ pub struct Esim {
 pub struct Card {
     inner: Arc<dyn Host>,
     lock: Mutex<()>,
+    /// The last lock attempt found the lock broken (one event per change, see `note_lock`).
+    lock_broken: AtomicBool,
 }
 
 impl Card {
     /// The card for this process (the mutex) and against other processes (the
-    /// host's file lock, see `CARD_FLOCK`), released together on drop.
-    fn hold(&self) -> Held<'_> {
+    /// host's file lock, see `CARD_FLOCK`), released together on drop. A broken file lock is
+    /// an error (fail closed): nothing runs on the card.
+    fn hold(&self) -> Result<Held<'_>, LockErr> {
         let g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        Held(g, self.inner.lock_card(true).unwrap_or(None))
+        let f = self.inner.lock_card(true);
+        self.note_lock(&f);
+        Ok(Held(g, f?))
+    }
+    /// Every lock attempt's answer: a broken lock (`Broken`) or a working one (held, or
+    /// `Taken` by someone else). The host hears only the changes, once each (`swap`, so
+    /// requests meeting a broken lock at once tell it once).
+    fn note_lock<T>(&self, r: &Result<T, LockErr>) {
+        let why = match r {
+            Err(LockErr::Broken(why)) => Some(why.as_str()),
+            _ => None,
+        };
+        if self.lock_broken.swap(why.is_some(), Ordering::SeqCst) != why.is_some() {
+            self.inner.card_lock_event(why);
+        }
+    }
+    /// A route's check before anything touches the card (before `pick` too, whose EID reads
+    /// need the lock): only a broken lock says no. Never waits; a lock taken here goes at once.
+    fn lock_ok(&self) -> bool {
+        let r = self.inner.lock_card(false);
+        self.note_lock(&r);
+        !matches!(r, Err(LockErr::Broken(_)))
+    }
+    /// A `qmi_uim_probe` command under the card lock, with the lock's answer (a reset must
+    /// know it did not run).
+    fn probe(&self, cmd: &str, limit: Duration) -> Result<String, LockErr> {
+        let _h = self.hold()?;
+        Ok(self.inner.sh(cmd, limit))
+    }
+    /// A card write (M1): under one hold, the slot's EID read again and compared with
+    /// `want_eid` (when the request's card is known), then lpac. Calls `inner` directly: the
+    /// mutex is not reentrant and a second flock on a new fd would wait on this one.
+    fn write_on(
+        &self,
+        slot: u8,
+        want_eid: Option<&str>,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<Result<Value, String>, Refused> {
+        let _h = self.hold().map_err(|_| Refused::Lock)?;
+        if let Some(w) = want_eid {
+            let out = self
+                .inner
+                .sh(&format!("{QMI_PROBE} eid {slot} 2>&1"), PROBE_TIMEOUT);
+            match parse_eid_probe(&out) {
+                Some(Ok(e)) if e.eq_ignore_ascii_case(w) => {}
+                Some(Ok(e)) => return Err(Refused::CardChanged(e)),
+                // QMI 80, nothing, a timeout: not a mismatch, but not confirmed either
+                _ => return Err(Refused::Unconfirmed),
+            }
+        }
+        Ok(self.inner.lpac_on(slot, args, timeout))
     }
     /// `None` while another call (or another process) has the card.
-    fn try_lpac(&self, args: &[&str], timeout: Duration) -> Option<Result<Value, String>> {
+    fn try_lpac_on(&self, slot: u8, args: &[&str], timeout: Duration) -> Option<Result<Value, String>> {
+        let _h = self.try_hold()?;
+        Some(self.inner.lpac_on(slot, args, timeout))
+    }
+    /// A `qmi_uim_probe` call only if the card is free now (the EID read never queues).
+    fn try_sh(&self, cmd: &str, limit: Duration) -> Option<String> {
+        let _h = self.try_hold()?;
+        Some(self.inner.sh(cmd, limit))
+    }
+    fn try_hold(&self) -> Option<Held<'_>> {
         let g = match self.lock.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
-        let _h = Held(g, self.inner.lock_card(false).ok()?);
-        Some(self.inner.lpac(args, timeout))
+        let f = self.inner.lock_card(false);
+        self.note_lock(&f);
+        Some(Held(g, f.ok()?))
+    }
+}
+
+/// The card host aimed at one slot: every lpac run goes to `slot` (the engine's helpers take a
+/// `&dyn Host` and need not know which slot they work on).
+struct OnSlot {
+    card: Arc<Card>,
+    slot: u8,
+}
+
+impl Host for OnSlot {
+    fn installed(&self) -> bool {
+        self.card.installed()
+    }
+    fn lpac(&self, args: &[&str], timeout: Duration) -> Result<Value, String> {
+        self.card.lpac_on(self.slot, args, timeout)
+    }
+    fn lpac_on(&self, slot: u8, args: &[&str], timeout: Duration) -> Result<Value, String> {
+        self.card.lpac_on(slot, args, timeout)
+    }
+    fn card_slots(&self) -> Vec<(u8, u64)> {
+        self.card.card_slots()
+    }
+    fn sh(&self, cmd: &str, limit: Duration) -> String {
+        self.card.sh(cmd, limit)
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.card.exists(path)
+    }
+    fn reboot(&self) {
+        self.card.reboot()
+    }
+    fn data_up(&self) -> bool {
+        self.card.data_up()
+    }
+    fn net_probe(&self) -> NetProbe {
+        self.card.net_probe()
+    }
+    fn wake(&self, hold: bool) {
+        self.card.wake(hold)
+    }
+    fn sleep(&self, d: Duration) {
+        self.card.sleep(d)
+    }
+    fn now(&self) -> Instant {
+        self.card.now()
+    }
+    fn lock_card(&self, wait: bool) -> Result<Option<std::fs::File>, LockErr> {
+        self.card.lock_card(wait)
+    }
+    fn last_auto_reboot(&self) -> Option<u64> {
+        self.card.last_auto_reboot()
+    }
+    fn note_auto_reboot(&self, unix: u64) {
+        self.card.note_auto_reboot(unix)
+    }
+    fn wall_unix(&self) -> u64 {
+        self.card.wall_unix()
+    }
+    fn note_write(&self, w: Option<&Value>) -> bool {
+        self.card.note_write(w)
+    }
+    fn pending_write(&self) -> Option<Value> {
+        self.card.pending_write()
+    }
+    fn switch_event(&self, ev: SwitchEvent) {
+        self.card.switch_event(ev)
     }
 }
 
@@ -296,13 +450,24 @@ impl Host for Card {
         self.inner.installed()
     }
     fn lpac(&self, args: &[&str], timeout: Duration) -> Result<Value, String> {
-        let _g = self.hold();
+        let Ok(_g) = self.hold() else {
+            return Err(CARD_LOCK_ERR.into());
+        };
         self.inner.lpac(args, timeout)
+    }
+    fn lpac_on(&self, slot: u8, args: &[&str], timeout: Duration) -> Result<Value, String> {
+        let Ok(_g) = self.hold() else {
+            return Err(CARD_LOCK_ERR.into());
+        };
+        self.inner.lpac_on(slot, args, timeout)
+    }
+    fn card_slots(&self) -> Vec<(u8, u64)> {
+        self.inner.card_slots()
     }
     fn sh(&self, cmd: &str, limit: Duration) -> String {
         if cmd.starts_with(QMI_PROBE) {
-            let _g = self.hold();
-            return self.inner.sh(cmd, limit);
+            // a broken lock: nothing, the same as a killed probe
+            return self.probe(cmd, limit).unwrap_or_default();
         }
         self.inner.sh(cmd, limit)
     }
@@ -327,7 +492,7 @@ impl Host for Card {
     fn now(&self) -> Instant {
         self.inner.now()
     }
-    fn lock_card(&self, wait: bool) -> Result<Option<std::fs::File>, ()> {
+    fn lock_card(&self, wait: bool) -> Result<Option<std::fs::File>, LockErr> {
         self.inner.lock_card(wait)
     }
     fn last_auto_reboot(&self) -> Option<u64> {
@@ -339,7 +504,7 @@ impl Host for Card {
     fn wall_unix(&self) -> u64 {
         self.inner.wall_unix()
     }
-    fn note_write(&self, w: Option<&Value>) {
+    fn note_write(&self, w: Option<&Value>) -> bool {
         self.inner.note_write(w)
     }
     fn pending_write(&self) -> Option<Value> {
@@ -356,6 +521,8 @@ impl Host for Card {
 struct ListCache {
     last: Option<(Value, Instant)>,
     switched_at: Option<Instant>,
+    /// the card `last` is from: (slot, insertion generation)
+    of: (u8, u64),
 }
 
 impl Esim {
@@ -369,13 +536,257 @@ impl Esim {
             host: Arc::new(Card {
                 inner: host,
                 lock: Mutex::new(()),
+                lock_broken: AtomicBool::new(false),
             }),
             job: Arc::new(Mutex::new(JobState::idle())),
             running: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
             list: Arc::new(Mutex::new(ListCache::default())),
             receipts: Arc::new(Mutex::new(Receipts::default())),
+            eids: Arc::new(Mutex::new(Eids::default())),
+            reread_at: Arc::new(Mutex::new(None)),
         }
+    }
+}
+
+/* -------------------------------------------------------------- *
+ *  Which card (docs/designs/dual-slot-removable.md §2, R2, R12)
+ * -------------------------------------------------------------- */
+
+/// What is in a card slot, as [`Esim::eid_of_slot`] answers core's card table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EidAnswer {
+    Found(String),
+    /// The ISD-R cannot be opened there: a plain card.
+    NotEuicc,
+    /// Not known yet (being read, the card is busy, or the answer was not clear).
+    Later,
+}
+
+/// A plain card answers QMI error 80 when the ISD-R channel is opened; an eUICC settling after
+/// a profile switch can too. So "not an eUICC" needs a second 80 at least this long after the
+/// first, and none within `EID_SETTLE` of a switch on that slot.
+const EID_PLAIN_AFTER: Duration = Duration::from_secs(60);
+const EID_SETTLE: Duration = Duration::from_secs(300);
+/// EID reads of one slot are at least this far apart; after `EID_MISSES` answers that say
+/// nothing (neither an EID nor error 80), `EID_SLOW` apart.
+const EID_GAP: Duration = Duration::from_secs(30);
+const EID_MISSES: u32 = 5;
+const EID_SLOW: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Debug, PartialEq)]
+enum Said {
+    Found(String),
+    NotEuicc,
+    /// one error-80 answer at this time
+    Suspect(Instant),
+}
+
+/// The EID answers per slot, each for one insertion generation.
+#[derive(Default)]
+struct Eids {
+    by_slot: std::collections::HashMap<u8, (u64, Said)>,
+    reading: std::collections::HashSet<u8>,
+    /// the slot and time of the last switch on it (its card may answer 80 for a while, and
+    /// its new profile's ICCID makes a new generation of the same card)
+    switched: Option<(u8, Instant)>,
+    /// per slot: the last read started, and answers in a row that said nothing
+    tried: std::collections::HashMap<u8, (Instant, u32)>,
+}
+
+/// `qmi_uim_probe eid <slot> 2>&1` → `Some(Ok(EID))`, `Some(Err(()))` for QMI error 80 at the
+/// ISD-R open, `None` for anything else.
+fn parse_eid_probe(out: &str) -> Option<Result<String, ()>> {
+    for l in out.lines() {
+        if let Some(e) = l.trim().strip_prefix("EID=") {
+            let e = e.trim();
+            if e.len() == 32 && e.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Some(Ok(e.to_ascii_uppercase()));
+            }
+        }
+    }
+    out.contains("qmi_error=80").then_some(Err(()))
+}
+
+/// One EID read of `slot` (generation `generation`), only if the card is free now.
+fn read_eid(card: &Card, eids: &Mutex<Eids>, running: &AtomicBool, slot: u8, generation: u64) {
+    if running.load(Ordering::SeqCst) || !card.exists(QMI_PROBE) {
+        return;
+    }
+    let Some(out) = card.try_sh(&format!("{QMI_PROBE} eid {slot} 2>&1"), PROBE_TIMEOUT) else {
+        return;
+    };
+    let now = card.now();
+    let mut e = eids.lock().unwrap_or_else(|x| x.into_inner());
+    let said = parse_eid_probe(&out);
+    let misses = e.tried.get(&slot).map_or(0, |t| t.1);
+    e.tried.insert(slot, (now, if said.is_none() { misses + 1 } else { 0 }));
+    match said {
+        Some(Ok(eid)) => {
+            e.by_slot.insert(slot, (generation, Said::Found(eid)));
+        }
+        Some(Err(())) => {
+            if e.switched.is_some_and(|(s, t)| s == slot && now.saturating_duration_since(t) < EID_SETTLE) {
+                return;
+            }
+            let next = match e.by_slot.get(&slot) {
+                Some((g, Said::Suspect(t))) if *g == generation => {
+                    if now.saturating_duration_since(*t) >= EID_PLAIN_AFTER {
+                        Said::NotEuicc
+                    } else {
+                        return;
+                    }
+                }
+                _ => Said::Suspect(now),
+            };
+            e.by_slot.insert(slot, (generation, next));
+        }
+        None => {}
+    }
+}
+
+/// The card a request is for: its slot and, when known, (generation, EID).
+#[derive(Debug, Clone, PartialEq)]
+struct Pick {
+    slot: u8,
+    /// the slot's insertion generation (0 on a host without a card table)
+    generation: u64,
+    card: Option<(u64, String)>,
+    /// more than one slot has a card (the answers then say which card)
+    dual: bool,
+}
+
+impl Esim {
+    /// The EID of the card in `slot` at insertion `generation` (core's card table asks every
+    /// poll). Never waits: an unknown card is read on a thread and `Later` comes back.
+    pub fn eid_of_slot(&self, slot: u8, generation: u64) -> EidAnswer {
+        if let Some(a) = self.eid_known(slot, generation) {
+            return a;
+        }
+        if self.busy() {
+            return EidAnswer::Later;
+        }
+        {
+            let mut e = self.eids.lock().unwrap_or_else(|e| e.into_inner());
+            let now = self.host.now();
+            // paced: never back to back, and slowly once the answers say nothing
+            if let Some(&(at, misses)) = e.tried.get(&slot) {
+                let gap = if misses >= EID_MISSES { EID_SLOW } else { EID_GAP };
+                if now.saturating_duration_since(at) < gap {
+                    return EidAnswer::Later;
+                }
+            }
+            if !e.reading.insert(slot) {
+                return EidAnswer::Later;
+            }
+            e.tried.entry(slot).and_modify(|t| t.0 = now).or_insert((now, 0));
+        }
+        let (card, eids, running) = (Arc::clone(&self.host), Arc::clone(&self.eids), Arc::clone(&self.running));
+        std::thread::spawn(move || {
+            read_eid(&card, &eids, &running, slot, generation);
+            eids.lock().unwrap_or_else(|e| e.into_inner()).reading.remove(&slot);
+        });
+        EidAnswer::Later
+    }
+
+    /// What is known about (slot, generation) without reading; `None` = not known yet. Our own
+    /// switch on the slot changes the card's ICCID, so a new generation: within `EID_SETTLE` of
+    /// it the eUICC is the same one, and its EID carries over.
+    fn eid_known(&self, slot: u8, generation: u64) -> Option<EidAnswer> {
+        let mut e = self.eids.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.host.now();
+        let ours = e.switched.is_some_and(|(s, t)| s == slot && now.saturating_duration_since(t) < EID_SETTLE);
+        match e.by_slot.get(&slot).cloned() {
+            Some((g, Said::Found(x))) if g == generation => Some(EidAnswer::Found(x)),
+            Some((g, Said::NotEuicc)) if g == generation => Some(EidAnswer::NotEuicc),
+            Some((g, Said::Found(x))) if ours && g < generation => {
+                e.by_slot.insert(slot, (generation, Said::Found(x.clone())));
+                Some(EidAnswer::Found(x))
+            }
+            _ => None,
+        }
+    }
+
+    /// The card a request names (`eid`) or, with none named, the only eSIM card. One slot with
+    /// a card (the single-slot unit): that slot, as always. Two: an omitted `eid` is only
+    /// answered once both are identified, and two eSIM cards need one named.
+    fn pick(&self, want: Option<&str>) -> Result<Pick, Reply> {
+        let slots = self.host.card_slots();
+        let want = want.map(|w| w.trim().to_ascii_uppercase()).filter(|w| !w.is_empty());
+        let known: Vec<(u8, u64, Option<EidAnswer>)> =
+            slots.iter().map(|&(s, g)| (s, g, self.eid_known(s, g))).collect();
+        // named by slot (`@<n>`): that slot's card, once it is known to be an eSIM card; the
+        // single-slot unit's own slot is the card as always
+        if let Some(n) = want.as_deref().and_then(|w| w.strip_prefix('@')) {
+            let Some(&(slot, g, ref k)) = n.parse::<u8>().ok().and_then(|n| known.iter().find(|(s, _, _)| *s == n))
+            else {
+                return Err(refuse(404, "no card in that slot"));
+            };
+            if slots.len() <= 1 {
+                return self.pick(None);
+            }
+            return match k {
+                Some(EidAnswer::Found(e)) => Ok(Pick { slot, generation: g, card: Some((g, e.clone())), dual: true }),
+                Some(EidAnswer::NotEuicc) => Err(refuse(404, "the card in that slot is not an eSIM card")),
+                _ => {
+                    let _ = self.eid_of_slot(slot, g);
+                    Err(refuse(503, "the card is still being identified: try again in a moment"))
+                }
+            };
+        }
+        let found: Vec<(u8, u64, String)> = known
+            .iter()
+            .filter_map(|(s, g, k)| match k {
+                Some(EidAnswer::Found(e)) => Some((*s, *g, e.clone())),
+                _ => None,
+            })
+            .collect();
+        if slots.len() <= 1 {
+            let (slot, g) = slots.first().copied().unwrap_or((1, 0));
+            let card = found.first().map(|(_, g, e)| (*g, e.clone()));
+            // a named card must be this one: an activation code is single-use
+            if let Some(w) = &want {
+                match &card {
+                    Some((_, e)) if e == w => {}
+                    Some(_) => return Err(refuse(404, "no eSIM card with that EID here")),
+                    None => {
+                        let _ = self.eid_of_slot(slot, g);
+                        return Err(refuse(503, "the card is still being identified: try again in a moment"));
+                    }
+                }
+            }
+            return Ok(Pick { slot, generation: g, card, dual: false });
+        }
+        // two slots: start a read for any card not identified yet (the single-slot unit's
+        // card is read by the card table, once per insertion, not on every request)
+        for (s, g, k) in &known {
+            if k.is_none() {
+                let _ = self.eid_of_slot(*s, *g);
+            }
+        }
+        let pending = known.iter().any(|(_, _, k)| k.is_none());
+        let pick = |(s, g, e): &(u8, u64, String)| Pick {
+            slot: *s,
+            generation: *g,
+            card: Some((*g, e.clone())),
+            dual: true,
+        };
+        match (&want, found.as_slice()) {
+            (Some(w), f) => match f.iter().find(|(_, _, e)| e == w) {
+                Some(x) => Ok(pick(x)),
+                None if pending => Err(refuse(503, "the cards are still being identified: try again in a moment")),
+                None => Err(refuse(404, "no eSIM card with that EID here")),
+            },
+            (None, _) if pending => Err(refuse(503, "the cards are still being identified: try again in a moment")),
+            (None, [one]) => Ok(pick(one)),
+            (None, []) => Err(refuse(404, "no eSIM card in either slot")),
+            (None, _) => Err(refuse(400, "two eSIM cards: say which one (eid)")),
+        }
+    }
+
+    /// The host aimed at `slot`.
+    fn on(&self, slot: u8) -> Arc<OnSlot> {
+        Arc::new(OnSlot { card: Arc::clone(&self.host), slot })
     }
 }
 
@@ -390,6 +801,19 @@ pub trait Host: Send + Sync + 'static {
     fn installed(&self) -> bool;
     /// Run lpac; the `data` of its final `{"type":"lpa"}` line.
     fn lpac(&self, args: &[&str], timeout: Duration) -> Result<Value, String>;
+    /// lpac on card slot `slot` (lpac's `UIM_SLOT`; 1 = the first). The default knows slot 1 only.
+    fn lpac_on(&self, slot: u8, args: &[&str], timeout: Duration) -> Result<Value, String> {
+        if slot == 1 {
+            self.lpac(args, timeout)
+        } else {
+            Err(format!("no card slot {slot} here"))
+        }
+    }
+    /// The card slots with a card in, each with its insertion generation (core's card table,
+    /// docs/designs/dual-slot-removable.md §1). The default: one slot that never changes.
+    fn card_slots(&self) -> Vec<(u8, u64)> {
+        vec![(1, 0)]
+    }
     /// A shell command's stdout (ubus reads, the UIM power-cycle, the mdm restart), its process
     /// group killed past `limit` (empty output then). See the `*_TIMEOUT` constants.
     fn sh(&self, cmd: &str, limit: Duration) -> String;
@@ -411,12 +835,14 @@ pub trait Host: Send + Sync + 'static {
         Instant::now()
     }
     /// The card lock other processes see (`CARD_FLOCK`): `Ok(Some)` held until
-    /// the file drops, `Ok(None)` no such lock here, `Err` taken (only when
-    /// `wait` is false).
-    #[allow(clippy::result_unit_err)]
-    fn lock_card(&self, _wait: bool) -> Result<Option<std::fs::File>, ()> {
+    /// the file drops, `Ok(None)` no such lock here, `Err(Taken)` held elsewhere (only when
+    /// `wait` is false), `Err(Broken)` it cannot be opened or locked: then nothing may touch
+    /// the card (esim-card-guard.md §1).
+    fn lock_card(&self, _wait: bool) -> Result<Option<std::fs::File>, LockErr> {
         Ok(None)
     }
+    /// The card lock went bad (`Some(why)`) or works again (`None`): once per change.
+    fn card_lock_event(&self, _broken: Option<&str>) {}
     /// Wall-clock seconds of the last identity-timeout reboot, if any.
     fn last_auto_reboot(&self) -> Option<u64> {
         None
@@ -429,11 +855,149 @@ pub trait Host: Send + Sync + 'static {
     }
     /// Where a switch is (the core's SIM identity tracking; its caches).
     fn switch_event(&self, _ev: SwitchEvent) {}
-    /// Keep (`Some`) or clear (`None`) the in-flight write record (`PENDING_WRITE`).
-    fn note_write(&self, _w: Option<&Value>) {}
+    /// Keep (`Some`) or clear (`None`) the in-flight write record (`PENDING_WRITE`). `false`:
+    /// keeping it failed, and a write must not start without its record.
+    fn note_write(&self, _w: Option<&Value>) -> bool {
+        true
+    }
     /// The write record a previous run left behind, if any.
     fn pending_write(&self) -> Option<Value> {
         None
+    }
+}
+
+/// Why the card lock was not taken ([`Host::lock_card`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockErr {
+    /// Another holder has it (only when not waiting): the lock itself works.
+    Taken,
+    /// The lock file cannot be opened or locked: fail closed, the card is left alone.
+    Broken(String),
+}
+
+/// How often a waiting card lock tries again.
+const LOCK_POLL: Duration = Duration::from_millis(200);
+
+/// Take the card lock file at `path` (create, no truncate). Waiting is a `try_lock` poll, so a
+/// signal (EINTR) is just another try on both paths and never reads as a broken lock.
+fn lock_file(path: &str, wait: bool) -> Result<std::fs::File, LockErr> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| LockErr::Broken(format!("open {path}: {e}")))?;
+    lock_loop(wait, || f.try_lock(), std::thread::sleep).map_err(|e| match e {
+        LockErr::Broken(why) => LockErr::Broken(format!("flock {path}: {why}")),
+        taken => taken,
+    })?;
+    Ok(f)
+}
+
+/// The retry loop of [`lock_file`]: `Interrupted` tries again, `WouldBlock` waits `LOCK_POLL`
+/// (or is `Taken` when not waiting), any other error is `Broken`.
+fn lock_loop(
+    wait: bool,
+    mut try_once: impl FnMut() -> Result<(), std::fs::TryLockError>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<(), LockErr> {
+    loop {
+        match try_once() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if wait => sleep(LOCK_POLL),
+            Err(std::fs::TryLockError::WouldBlock) => return Err(LockErr::Taken),
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(LockErr::Broken(e.to_string())),
+        }
+    }
+}
+
+/// The doctor's check of the card lock at `path`: usable (taken here, or held by someone
+/// else) or why not. Never waits; a lock taken here is let go at once.
+pub fn probe_card_lock(path: &str) -> Result<(), String> {
+    match lock_file(path, false) {
+        Ok(_) | Err(LockErr::Taken) => Ok(()),
+        Err(LockErr::Broken(why)) => Err(why),
+    }
+}
+
+/// What a card write's lpac run (lpac's error, `CARD_LOCK_ERR`) says when the lock is broken:
+/// not "busy" and not "transitional" to [`is_card_busy`] / [`is_transitional`].
+const CARD_LOCK_ERR: &str = "card lock unavailable: nothing was sent to the card (see doctor)";
+
+/// A card write [`Card::write_on`] did not send (esim-card-guard.md §1, M1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Refused {
+    /// The card lock is broken.
+    Lock,
+    /// Another card is in the slot: its EID.
+    CardChanged(String),
+    /// The card in the slot could not be identified (QMI 80, no answer, a timeout).
+    Unconfirmed,
+}
+
+impl Refused {
+    /// The job's `reason` / the reply's `error`.
+    fn reason(&self) -> &'static str {
+        match self {
+            Refused::Lock => "card_lock",
+            Refused::CardChanged(_) => "card_changed",
+            Refused::Unconfirmed => "card_unconfirmed",
+        }
+    }
+    /// The job's message (never with an activation code in it).
+    fn message(&self, slot: u8) -> String {
+        match self {
+            Refused::Lock => CARD_LOCK_ERR.to_owned(),
+            Refused::CardChanged(_) => format!(
+                "the eSIM card in slot {slot} is not the one asked for: nothing was sent to the card"
+            ),
+            Refused::Unconfirmed => format!(
+                "could not confirm which eSIM card is in slot {slot}: nothing was sent to the card; try again in a moment"
+            ),
+        }
+    }
+    /// The reply of a route that writes inline (nickname).
+    fn reply(&self) -> Reply {
+        match self {
+            Refused::Unconfirmed => refuse(503, self.reason()),
+            _ => refuse(409, self.reason()),
+        }
+    }
+}
+
+/// A write found another card in `slot` (`eid`): remember it for the slot's newest generation
+/// (not cleared, so a single-slot unit's next write is still checked), and drop the slot's
+/// cached profile list (the old card's).
+fn card_changed(
+    eids: &Mutex<Eids>,
+    list: &Mutex<ListCache>,
+    h: &dyn Host,
+    slot: u8,
+    picked: u64,
+    eid: &str,
+) {
+    let g = h
+        .card_slots()
+        .iter()
+        .find(|(s, _)| *s == slot)
+        .map_or(picked, |&(_, g)| g.max(picked));
+    eprintln!(
+        "esim: slot {slot} holds another card now (EID ...{})",
+        &eid[eid.len().saturating_sub(4)..]
+    );
+    let mut e = eids.lock().unwrap_or_else(|e| e.into_inner());
+    e.by_slot.insert(slot, (g, Said::Found(eid.to_owned())));
+    // the card was swapped by hand: a recent switch on this slot no longer makes the next
+    // generation the same eUICC (`eid_known`, `read_eid`)
+    if e.switched.is_some_and(|(s, _)| s == slot) {
+        e.switched = None;
+    }
+    drop(e);
+    let mut c = list.lock().unwrap_or_else(|e| e.into_inner());
+    if c.of.0 == slot {
+        c.last = None;
     }
 }
 
@@ -477,8 +1041,10 @@ fn net_check(h: &dyn Host) -> (&'static str, u32) {
 /// A switch's steps as the host hears them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SwitchEvent {
-    /// Starting: the data call is about to go away for a profile `target`.
-    Leaving { target: String },
+    /// Starting a switch to profile `target` on card slot `slot`. `data_slot`: that slot carries
+    /// data, so the data call is about to go away; otherwise the switch stays on the card
+    /// (standby / off slot) and the data card's identity does not move.
+    Leaving { target: String, slot: u8, data_slot: bool },
     /// The card took the profile; the modem stack is being resynced.
     CardSwitched,
     /// The job ended, whichever way (also just before an automatic reboot): its `reason`
@@ -518,6 +1084,8 @@ pub struct RealHost {
     pub net_probe: Box<dyn Fn() -> NetProbe + Send + Sync>,
     pub planned_reboot: Box<dyn Fn() + Send + Sync>,
     pub switch_event: Box<dyn Fn(SwitchEvent) + Send + Sync>,
+    /// [`Host::card_slots`]: core's card table (present slots, insertion generation).
+    pub card_slots: Box<dyn Fn() -> Vec<(u8, u64)> + Send + Sync>,
 }
 
 impl Host for RealHost {
@@ -525,7 +1093,13 @@ impl Host for RealHost {
         installed()
     }
     fn lpac(&self, args: &[&str], timeout: Duration) -> Result<Value, String> {
-        run_lpac(args, timeout)
+        run_lpac(1, args, timeout)
+    }
+    fn lpac_on(&self, slot: u8, args: &[&str], timeout: Duration) -> Result<Value, String> {
+        run_lpac(slot, args, timeout)
+    }
+    fn card_slots(&self) -> Vec<(u8, u64)> {
+        (self.card_slots)()
     }
     fn sh(&self, cmd: &str, limit: Duration) -> String {
         run_cmd(cmd, limit)
@@ -548,23 +1122,15 @@ impl Host for RealHost {
     fn sleep(&self, d: Duration) {
         std::thread::sleep(d)
     }
-    fn lock_card(&self, wait: bool) -> Result<Option<std::fs::File>, ()> {
-        let Ok(f) = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(CARD_FLOCK)
-        else {
-            return Ok(None);
-        };
-        if wait {
-            Ok(f.lock().ok().map(|_| f))
-        } else {
-            match f.try_lock() {
-                Ok(()) => Ok(Some(f)),
-                Err(std::fs::TryLockError::WouldBlock) => Err(()),
-                Err(_) => Ok(None),
-            }
+    fn lock_card(&self, wait: bool) -> Result<Option<std::fs::File>, LockErr> {
+        lock_file(CARD_FLOCK, wait).map(Some)
+    }
+    fn card_lock_event(&self, broken: Option<&str>) {
+        match broken {
+            Some(why) => eprintln!(
+                "esim: card lock {CARD_FLOCK}: {why}: card left alone until it works again"
+            ),
+            None => eprintln!("esim: card lock {CARD_FLOCK} usable again"),
         }
     }
     fn last_auto_reboot(&self) -> Option<u64> {
@@ -584,21 +1150,23 @@ impl Host for RealHost {
     fn switch_event(&self, ev: SwitchEvent) {
         (self.switch_event)(ev)
     }
-    fn note_write(&self, w: Option<&Value>) {
+    fn note_write(&self, w: Option<&Value>) -> bool {
         match w {
-            Some(w) => {
-                let tmp = format!("{PENDING_WRITE}.tmp");
-                if std::fs::write(&tmp, w.to_string()).is_ok() {
-                    let _ = std::fs::rename(&tmp, PENDING_WRITE);
+            Some(w) => match write_record(Path::new(PENDING_WRITE), w) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("esim: keeping the write record {PENDING_WRITE}: {e}");
+                    false
                 }
-            }
+            },
             None => {
                 let _ = std::fs::remove_file(PENDING_WRITE);
+                true
             }
         }
     }
     fn pending_write(&self) -> Option<Value> {
-        serde_json::from_str(&std::fs::read_to_string(PENDING_WRITE).ok()?).ok()
+        read_record(Path::new(PENDING_WRITE), now_unix())
     }
 }
 
@@ -615,7 +1183,7 @@ fn installed() -> bool {
 
 /// One lpac call. lpac prints a JSON object per line (progress records, then one
 /// `{"type":"lpa"}` result); the answer is that result's `data`.
-fn run_lpac(args: &[&str], deadline: Duration) -> Result<Value, String> {
+fn run_lpac(slot: u8, args: &[&str], deadline: Duration) -> Result<Value, String> {
     let bundle_ready = installed();
     if !bundle_ready {
         return Err(String::from("lpac not installed under /data/esim"));
@@ -624,24 +1192,41 @@ fn run_lpac(args: &[&str], deadline: Duration) -> Result<Value, String> {
     // killed, the modem keeps that channel open for good (measured 10-18: not
     // reclaimed after 3 min, and two kills used up every free channel), so the
     // watchdog closes it after the kill.
-    let chan = free_channel();
-    let ran = run_group(
-        Command::new(LPAC_BIN).args(args).envs([
-            // APDUs over QRTR to the modem; HTTP to the SM-DP+ through curl.
-            ("LPAC_APDU", "qmi_qrtr"),
-            ("LPAC_HTTP", "curl"),
-            // The bundle's own libraries, plus the statx shim.
-            ("LD_LIBRARY_PATH", LIB_DIR),
-            ("LD_PRELOAD", COMPAT_SHIM),
-        ]),
-        deadline,
-    )
-    .map_err(|err| format!("spawn lpac failed: {err}"))?;
+    let chan = free_channel_on(slot);
+    let mut cmd = Command::new(LPAC_BIN);
+    cmd.args(args).envs([
+        // APDUs over QRTR to the modem; HTTP to the SM-DP+ through curl.
+        ("LPAC_APDU", "qmi_qrtr"),
+        ("LPAC_HTTP", "curl"),
+        // The bundle's own libraries, plus the statx shim.
+        ("LD_LIBRARY_PATH", LIB_DIR),
+        ("LD_PRELOAD", COMPAT_SHIM),
+    ]);
+    // the card in another slot (u60g 11-16: lpac reads slot 2 with UIM_SLOT=2); slot 1 runs
+    // exactly as before
+    if slot != 1 {
+        cmd.env("UIM_SLOT", slot.to_string());
+    }
+    let ran = run_group(&mut cmd, deadline).map_err(|err| format!("spawn lpac failed: {err}"))?;
     lpac_result(ran, deadline, || {
-        release_after_kill(chan, free_channel, |c| {
-            run_cmd(&format!("{QMI_PROBE} close {c} 2>/dev/null"), PROBE_TIMEOUT);
+        release_after_kill(chan, || free_channel_on(slot), |c| {
+            if slot == 1 {
+                run_cmd(&format!("{QMI_PROBE} close {c} 2>/dev/null"), PROBE_TIMEOUT);
+            } else if probe_closes_by_slot() {
+                run_cmd(&format!("{QMI_PROBE} close {c} {slot} 2>/dev/null"), PROBE_TIMEOUT);
+            } else {
+                // an older probe reads `close <c> <slot>` as slot 1's channel c: leave it
+                eprintln!("esim: channel {c} on slot {slot} left open (the probe cannot close by slot)");
+            }
         });
     })
+}
+
+/// The deployed probe takes `close <chan> [slot]` (its usage line says so); an older one would
+/// close the channel on slot 1 instead.
+fn probe_closes_by_slot() -> bool {
+    static KNOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KNOWS.get_or_init(|| run_cmd(&format!("{QMI_PROBE} 2>&1"), PROBE_TIMEOUT).contains("close <chan> [slot]"))
 }
 
 /// After a kill: close `guess` (the channel lpac was expected to get) only when it is
@@ -695,7 +1280,21 @@ fn lpac_result(ran: Ran, timeout: Duration, release: impl FnOnce()) -> Result<Va
 /// Lowest free logical channel on the card, read by opening and closing one
 /// (`qmi_uim_probe open` prints `[open] channel=N` on stderr).
 pub fn free_channel() -> Option<u8> {
-    channel_of(&run_cmd(&format!("{QMI_PROBE} open 2>&1"), PROBE_TIMEOUT))
+    free_channel_on(1)
+}
+
+/// [`free_channel`] on card slot `slot`.
+fn free_channel_on(slot: u8) -> Option<u8> {
+    channel_of(&run_cmd(&probe_open(slot), PROBE_TIMEOUT))
+}
+
+/// The probe's channel open on `slot` (slot 1 as it always was).
+fn probe_open(slot: u8) -> String {
+    if slot == 1 {
+        format!("{QMI_PROBE} open 2>&1")
+    } else {
+        format!("{QMI_PROBE} open {slot} 2>&1")
+    }
 }
 
 /// What the deep diagnosis' channel check found (deep-diag-v2 Q1).
@@ -775,6 +1374,8 @@ const MDM_INITD: &str = "/etc/init.d/zte_topsw_mdm";
  *   device; 30 s is generous, the switch then falls back to the reboot if nothing converged. */
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const SIMRESET_TIMEOUT: Duration = Duration::from_secs(15);
+/// Least time between two [`Esim::reread`]s: each one power-cycles a card.
+const REREAD_GAP: Duration = Duration::from_secs(20);
 const UBUS_TIMEOUT: Duration = Duration::from_secs(10);
 const MDM_RESTART_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -905,24 +1506,26 @@ fn kill_group(child: &mut std::process::Child) {
 /// The identity the stock modem stack has cached, as (imsi, iccid). It trails the card
 /// until the stack reads it again. `sim_iccid` ends in a BCD filler nibble ("...072F")
 /// and is briefly empty after a re-read, which is why callers go by the IMSI first.
-fn ubus_sim_identity(h: &dyn Host) -> (String, String) {
+fn ubus_sim_identity(h: &dyn Host, slot: u8) -> (String, String) {
     let raw = h.sh(
         "ubus -t 5 call zwrt_zte_mdm.api get_sim_info '{}'",
         UBUS_TIMEOUT,
     );
     let info: Value = serde_json::from_str(&raw).unwrap_or_default();
     let field = |k: &str| info[k].as_str().map(str::to_owned).unwrap_or_default();
-    (field("sim_imsi"), field("sim_iccid"))
+    // `sim_*` is slot 1, `sim2_*` slot 2 (R1/D3: the target slot's own fields)
+    let p = if slot == 1 { "sim_".to_string() } else { format!("sim{slot}_") };
+    (field(&format!("{p}imsi")), field(&format!("{p}iccid")))
 }
 
 /// True once the stock stack is on the profile we switched to: the barrier is healthy
 /// and either the IMSI moved off the one read before the switch, or the ICCID (once it
 /// is filled in) matches the target.
-fn switch_converged(h: &dyn Host, target_iccid: &str, old_imsi: &str) -> bool {
+fn switch_converged(h: &dyn Host, slot: u8, target_iccid: &str, old_imsi: &str) -> bool {
     if !ubus_sync_ok(h) {
         return false;
     }
-    let (now_imsi, now_iccid) = ubus_sim_identity(h);
+    let (now_imsi, now_iccid) = ubus_sim_identity(h, slot);
     // With no IMSI from before the switch, "changed" means nothing; fall back to the ICCID.
     let moved = match (now_imsi.is_empty(), old_imsi.is_empty()) {
         (false, false) => now_imsi != old_imsi,
@@ -955,6 +1558,25 @@ fn valid_iccid(s: &str) -> bool {
 }
 
 /// A request field as trimmed, non-empty text.
+/// The card a request names: its `eid`, else its `slot` as [`slot_ref`] (the UIs only see an
+/// EID's tail in core's card table, so they name the slot; dual-slot T8).
+fn named(v: &Value) -> Option<String> {
+    if let Some(e) = body_str(v, "eid") {
+        return Some(e.to_owned());
+    }
+    let slot = match v.get("slot")? {
+        Value::Number(n) => n.as_u64()?,
+        Value::String(t) => t.trim().parse().ok()?,
+        _ => return None,
+    };
+    u8::try_from(slot).ok().map(slot_ref)
+}
+
+/// A card named by its slot where an EID goes (`pick`, the `*_of` reads): `@<slot>`.
+pub fn slot_ref(slot: u8) -> String {
+    format!("@{slot}")
+}
+
 fn body_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     let text = v.get(key)?.as_str()?.trim();
     (!text.is_empty()).then_some(text)
@@ -978,21 +1600,53 @@ fn is_transitional(err: &str) -> bool {
 
 /// ICCIDs compared the way the card and the ZTE stack spell them: lpac and
 /// `sim_iccid` can carry the BCD pad nibble ("…072F").
-/// Is slot 1 (the eSIM card's) out of use on a dual-SIM device: switched off
-/// (`sim1_provision_state` "0") or not the slot data is on (`current_sim_slot`)?
-/// `get_sim_info`'s `sim_*` fields are always slot 1, `sim2_*` slot 2. Missing
-/// fields (a single-slot device, a failed read) mean in use.
-fn esim_slot_idle(h: &dyn Host) -> bool {
+/// The switch target's slot as `get_sim_info` has it now (`sim1/2_provision_state`,
+/// `current_sim_slot`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Role {
+    /// data is on this slot: only then may a switch reset, restart the stack or reboot
+    data: bool,
+    /// the answer had dual-slot fields (the role can change under a switch: re-check it)
+    dual: bool,
+}
+
+/// Slot 1: out of use only when switched off or data is on another slot; missing fields (a
+/// single-slot device, a failed read) mean in use, as always. Any other slot is the data slot
+/// only on a positive read: provisioned and `current_sim_slot` naming it.
+fn slot_role(h: &dyn Host, slot: u8) -> Role {
     let v = serde_json::from_str::<Value>(&h.sh(
         "ubus -t 5 call zwrt_zte_mdm.api get_sim_info '{}' # slots",
         UBUS_TIMEOUT,
     ))
     .unwrap_or(Value::Null);
-    let off = v["sim1_provision_state"].as_str() == Some("0");
-    let elsewhere = v["current_sim_slot"]
-        .as_str()
-        .is_some_and(|s| !s.is_empty() && s != "1");
-    off || elsewhere
+    let prov = v[format!("sim{slot}_provision_state")].as_str();
+    let cur = v["current_sim_slot"].as_str().filter(|s| !s.is_empty());
+    let dual = v.get("sim1_provision_state").is_some() || cur.is_some() || v["support_dual_sim"] == "1";
+    let data = if slot == 1 {
+        prov != Some("0") && cur.is_none_or(|c| c == "1")
+    } else {
+        prov == Some("1") && cur == Some(slot.to_string().as_str())
+    };
+    Role { data, dual }
+}
+
+/// Before a step with side effects (R7/D9): the slot is still the data slot and still holds
+/// the card the switch started on. Not by generation: the switch's own enable gives the card a
+/// new ICCID and so a new generation; by a card still being there whose EID, once read, is
+/// still `eid`.
+fn still_ours(h: &dyn Host, eids: &Mutex<Eids>, slot: u8, eid: Option<&str>) -> bool {
+    if !slot_role(h, slot).data {
+        return false;
+    }
+    let Some(eid) = eid else { return true };
+    let Some(&(_, g)) = h.card_slots().iter().find(|(s, _)| *s == slot) else {
+        return false;
+    };
+    match eids.lock().unwrap_or_else(|e| e.into_inner()).by_slot.get(&slot) {
+        Some((x, Said::Found(e))) if *x == g => e == eid,
+        Some((x, Said::NotEuicc)) if *x == g => false,
+        _ => true,
+    }
 }
 
 fn iccid_eq(a: &str, b: &str) -> bool {
@@ -1269,6 +1923,8 @@ struct Receipts {
     gave_up: bool,
     /// the thread in [`Esim::run_receipts`], woken when `next` changes
     waker: Option<std::thread::Thread>,
+    /// the card slot whose notifications wait (0 = slot 1)
+    slot: u8,
 }
 
 /// A trigger: start the ladder over, the first round `delay` from `now`.
@@ -1402,7 +2058,22 @@ impl Esim {
 
     /// One due round of the re-send.
     fn receipts_round(&self) {
-        let h: &dyn Host = &*self.host;
+        // the card whose notifications wait; none named yet (the start's round): the only eSIM
+        // card, once the cards are identified (a dual-slot unit's eUICC may be in slot 2)
+        let named = self.receipts.lock().unwrap_or_else(|e| e.into_inner()).slot;
+        let slot = match named {
+            0 => match self.pick(None) {
+                Ok(p) => p.slot,
+                Err(_) => {
+                    self.receipts.lock().unwrap_or_else(|e| e.into_inner()).next =
+                        Some(self.host.now() + RECEIPT_BUSY_AGAIN);
+                    return;
+                }
+            },
+            s => s,
+        };
+        let on = self.on(slot);
+        let h: &dyn Host = &*on;
         if !h.installed() {
             idle_receipts(&self.receipts);
             return;
@@ -1496,13 +2167,29 @@ fn contained<T>(step: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 // ---- routes ----
 
 impl Esim {
+    /// 409 `card_lock` when the card lock is broken (E2): checked before `pick`, whose EID reads
+    /// need the lock too, so a dual-slot unit does not answer "still identifying" for ever.
+    fn lock_refusal(&self) -> Option<Reply> {
+        (!self.host.lock_ok()).then(|| refuse(409, Refused::Lock.reason()))
+    }
     /// GET /api/esim/status: who the chip is and how much room it has. With no
     /// bundle on the device the answer is `installed: false` and the UIs explain setup.
     pub fn status(&self) -> (u16, Value) {
+        self.status_of(None)
+    }
+    /// [`Esim::status`] of the card `eid` names (none: the only eSIM card).
+    pub fn status_of(&self, eid: Option<&str>) -> (u16, Value) {
         if !self.host.installed() {
             return (200, json!({"ok": true, "data": {"installed": false}}));
         }
-        match self.host.lpac(&["chip", "info"], LPAC_TIMEOUT_FAST) {
+        if let Some(r) = self.lock_refusal() {
+            return r;
+        }
+        let pick = match self.pick(eid) {
+            Ok(p) => p,
+            Err(reply) => return reply,
+        };
+        match self.host.lpac_on(pick.slot, &["chip", "info"], LPAC_TIMEOUT_FAST) {
             Ok(chip) => {
                 let addrs = &chip["EuiccConfiguredAddresses"];
                 let info = &chip["EUICCInfo2"];
@@ -1515,13 +2202,19 @@ impl Esim {
                     "firmware_version": info["euiccFirmwareVer"],
                     "free_nvm": info["extCardResource"]["freeNonVolatileMemory"],
                 });
-                (200, json!({"ok": true, "data": data}))
+                (200, json!({"ok": true, "data": with_card(data, &pick)}))
             }
+            // the lock went bad after the check: card_lock, as the check says (nothing ran)
+            Err(e) if e == CARD_LOCK_ERR => refuse(409, Refused::Lock.reason()),
             Err(e) => (502, json!({"ok": false, "error": e})),
         }
     }
     /// GET /api/esim/profiles
     pub fn profiles(&self) -> (u16, Value) {
+        self.profiles_of(None)
+    }
+    /// [`Esim::profiles`] of the card `eid` names (none: the only eSIM card).
+    pub fn profiles_of(&self, eid: Option<&str>) -> (u16, Value) {
         if !self.host.installed() {
             return (
                 200,
@@ -1536,17 +2229,25 @@ impl Esim {
                 json!({"ok": true, "data": {"installed": true, "busy": true, "profiles": Value::Null}}),
             );
         }
-        let Some(res) = self.host.try_lpac(&["profile", "list"], LPAC_TIMEOUT_FAST) else {
+        let pick = match self.pick(eid) {
+            Ok(p) => p,
+            Err(reply) => return reply,
+        };
+        let key = (pick.slot, pick.generation);
+        let Some(res) = self.host.try_lpac_on(pick.slot, &["profile", "list"], LPAC_TIMEOUT_FAST) else {
             // another read has the card: the last list if there is one, else "busy" as above
             let now = self.host.now();
-            return match &self.list.lock().unwrap().last {
+            let c = self.list.lock().unwrap();
+            // only this card's list: another card's (or a card since pulled) is not "stale"
+            let last = c.last.as_ref().filter(|_| c.of == key);
+            return match last {
                 Some((l, at)) => (
                     200,
-                    json!({"ok": true, "data": {
+                    json!({"ok": true, "data": with_card(json!({
                         "installed": true, "busy": false, "profiles": l,
                         "stale": true, "updating": true,
                         "age_s": now.saturating_duration_since(*at).as_secs(),
-                    }}),
+                    }), &pick)}),
                 ),
                 None => (
                     200,
@@ -1557,11 +2258,13 @@ impl Esim {
         match res {
             Ok(d) => {
                 if d.is_array() {
-                    self.list.lock().unwrap().last = Some((d.clone(), self.host.now()));
+                    let mut c = self.list.lock().unwrap();
+                    c.last = Some((d.clone(), self.host.now()));
+                    c.of = key;
                 }
                 (
                     200,
-                    json!({"ok": true, "data": {"installed": true, "busy": false, "profiles": d}}),
+                    json!({"ok": true, "data": with_card(json!({"installed": true, "busy": false, "profiles": d}), &pick)}),
                 )
             }
             Err(e) => {
@@ -1570,18 +2273,18 @@ impl Esim {
                 let settling = c
                     .switched_at
                     .is_some_and(|t| now.saturating_duration_since(t) < LIST_STALE_WINDOW);
-                match &c.last {
+                match c.last.as_ref().filter(|_| c.of == key) {
                     Some((l, at)) if settling && is_transitional(&e) => {
                         eprintln!(
                             "esim: profile list while the card settles: {e}; last good list served"
                         );
                         (
                             200,
-                            json!({"ok": true, "data": {
+                            json!({"ok": true, "data": with_card(json!({
                                 "installed": true, "busy": false, "profiles": l,
                                 "stale": true, "updating": true,
                                 "age_s": now.saturating_duration_since(*at).as_secs(),
-                            }}),
+                            }), &pick)}),
                         )
                     }
                     _ => (502, json!({"ok": false, "error": e})),
@@ -1591,16 +2294,24 @@ impl Esim {
     }
     /// GET /api/esim/notifications
     pub fn notifications(&self) -> (u16, Value) {
+        self.notifications_of(None)
+    }
+    /// [`Esim::notifications`] of the card `eid` names (none: the only eSIM card).
+    pub fn notifications_of(&self, eid: Option<&str>) -> (u16, Value) {
         if !self.host.installed() {
             return (200, json!({"ok": true, "data": []}));
         }
         if self.running.load(Ordering::Relaxed) {
             return (200, json!({"ok": true, "data": Value::Null}));
         }
+        let pick = match self.pick(eid) {
+            Ok(p) => p,
+            Err(reply) => return reply,
+        };
         // another call has the card: null, the same answer as under a job
         let Some(res) = self
             .host
-            .try_lpac(&["notification", "list"], LPAC_TIMEOUT_FAST)
+            .try_lpac_on(pick.slot, &["notification", "list"], LPAC_TIMEOUT_FAST)
         else {
             return (200, json!({"ok": true, "data": Value::Null}));
         };
@@ -1647,7 +2358,8 @@ impl Esim {
             return ChannelCheck::Busy;
         }
         // PROBE_TIMEOUT kills a hung probe, so the slot cannot stay taken.
-        let probe = format!("{QMI_PROBE} open 2>&1");
+        let slot = self.pick(None).map_or(1, |p| p.slot);
+        let probe = probe_open(slot);
         let out = contained(|| Ok(self.host.sh(&probe, PROBE_TIMEOUT))).unwrap_or_default();
         self.running.store(false, Ordering::SeqCst);
         channel_check_of(&out)
@@ -1672,6 +2384,82 @@ impl Esim {
         }
         self.cancel.store(true, Ordering::SeqCst);
         (200, json!({"ok": true}))
+    }
+    /// POST /api/esim/reread `{"slot": N}` — read a card slot that is not in use again (a UIM
+    /// power-cycle of that slot), any card, eSIM or not. The modem does not notice a card put
+    /// into a slot by itself (dual-slot design, T9), so after a swap this stands in for a restart.
+    /// Only an off slot of a dual-slot unit: never the data slot (its data would drop) and never a
+    /// provisioned standby slot (T9 O-3: the stock stack then loses that card until a restart).
+    /// Errors: `slot` (not 1 or 2), `single_slot`, `no_tool`, `data_slot`, `standby_slot`,
+    /// `too_soon` (within `REREAD_GAP` of the last), `operation in progress`, `reset_failed`.
+    pub fn reread(&self, body: &[u8]) -> (u16, Value) {
+        let v = match json_body(body) {
+            Ok(parsed) => parsed,
+            Err(reply) => return reply,
+        };
+        let Some(slot) = v["slot"].as_u64().filter(|n| matches!(n, 1 | 2)).map(|n| n as u8) else {
+            return refuse(400, "slot");
+        };
+        let role = slot_role(&*self.host, slot);
+        if !role.dual {
+            return refuse(404, "single_slot");
+        }
+        if !self.host.exists(QMI_PROBE) {
+            return refuse(404, "no_tool");
+        }
+        if let Some(r) = self.lock_refusal() {
+            return r;
+        }
+        if role.data {
+            return refuse(409, "data_slot");
+        }
+        let info = serde_json::from_str::<Value>(&self.host.sh(
+            "ubus -t 5 call zwrt_zte_mdm.api get_sim_info '{}' # slots",
+            UBUS_TIMEOUT,
+        ))
+        .unwrap_or(Value::Null);
+        if info[format!("sim{slot}_provision_state")] == "1" {
+            return refuse(409, "standby_slot");
+        }
+        {
+            let last = self.reread_at.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| self.host.now().saturating_duration_since(t) < REREAD_GAP) {
+                return refuse(429, "too_soon");
+            }
+        }
+        // the job slot, not a job: the last switch's record stays what the pages show
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return busy_reply();
+        }
+        // the probe says each step's outcome on stderr
+        let ran = contained(|| {
+            Ok(self.host.probe(
+                &format!("{QMI_PROBE} simreset {slot} 2>&1"),
+                SIMRESET_TIMEOUT,
+            ))
+        });
+        let out = match ran {
+            // the lock went bad since the check: nothing ran, so no spacing either
+            Ok(Err(_)) => {
+                self.running.store(false, Ordering::SeqCst);
+                return refuse(409, Refused::Lock.reason());
+            }
+            Ok(Ok(out)) => out,
+            Err(_) => String::new(),
+        };
+        // the job slot was held throughout: no other reread came in meanwhile
+        *self.reread_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.host.now());
+        self.running.store(false, Ordering::SeqCst);
+        eprintln!("esim: reread slot {slot}: {}", out.lines().last().unwrap_or("no output"));
+        if out.contains("[power_up] OK") {
+            (200, json!({"ok": true, "data": {"slot": slot}}))
+        } else {
+            refuse(502, "reset_failed")
+        }
     }
     /// POST /api/esim/nickname with `{iccid, nickname}`; an empty nickname removes it.
     /// Answered inline, since it is one quick exchange with the card.
@@ -1698,9 +2486,17 @@ impl Esim {
         if !nickname_chars_ok(nickname) {
             return refuse(400, "nickname has control characters");
         }
+        if let Some(r) = self.lock_refusal() {
+            return r;
+        }
+        let pick = match self.pick(named(&v).as_deref()) {
+            Ok(p) => p,
+            Err(reply) => return reply,
+        };
+        let on = self.on(pick.slot);
+        let h: &dyn Host = &*on;
         // the other profiles as they are before: a rename must leave them alone
-        let before = self
-            .host
+        let before = h
             .lpac(&["profile", "list"], LPAC_TIMEOUT_FAST)
             .ok()
             .filter(Value::is_array);
@@ -1716,14 +2512,25 @@ impl Esim {
                 return refuse(409, "snapshot_changed");
             }
         }
-        if let Err(e) = self.host.lpac(
+        // M1: the card in the slot is still the one picked, read under the write's own hold
+        let want = pick.card.as_ref().map(|(_, e)| e.as_str());
+        match on.card.write_on(
+            pick.slot,
+            want,
             &["profile", "nickname", &iccid, nickname],
             LPAC_TIMEOUT_FAST,
         ) {
-            return (502, json!({"ok": false, "error": e}));
+            Err(r) => {
+                if let Refused::CardChanged(e) = &r {
+                    card_changed(&self.eids, &self.list, h, pick.slot, pick.generation, e);
+                }
+                return r.reply();
+            }
+            Ok(Err(e)) => return (502, json!({"ok": false, "error": e})),
+            Ok(Ok(_)) => {}
         }
         // read it back from the card: the write answering ok is not the name being there
-        let Some(list) = read_profiles_retry(self.host.as_ref()) else {
+        let Some(list) = read_profiles_retry(h) else {
             return (200, json!({"ok": true, "verified": false}));
         };
         if before
@@ -1772,6 +2579,13 @@ impl Esim {
             Ok(id) => id,
             Err(reply) => return reply,
         };
+        if let Some(r) = self.lock_refusal() {
+            return r;
+        }
+        let pick = match self.pick(named(&v).as_deref()) {
+            Ok(p) => p,
+            Err(reply) => return reply,
+        };
         let Some(job_id) = self.try_start_job("switch", &iccid) else {
             return busy_reply();
         };
@@ -1784,27 +2598,44 @@ impl Esim {
         let job = Arc::clone(&self.job);
         let running = Arc::clone(&self.running);
         let cancel = Arc::clone(&self.cancel);
-        let h = Arc::clone(&self.host);
+        let on = self.on(pick.slot);
         let list = Arc::clone(&self.list);
         let receipts = Arc::clone(&self.receipts);
+        let eids = Arc::clone(&self.eids);
+        let (slot, key) = (pick.slot, (pick.slot, pick.generation));
+        // the card the switch is for: re-checked before every step with side effects
+        let eid = pick.card.as_ref().map(|(_, e)| e.clone()).filter(|_| pick.dual);
+        // M1: the enable's own check, the single-slot unit's identified card included
+        let want_eid = pick.card.as_ref().map(|(_, e)| e.clone());
         std::thread::spawn(move || {
-            let h: &dyn Host = &*h;
+            let h: &dyn Host = &*on;
             h.wake(true);
+            // the card took the profile (only then is its next generation the same eUICC)
+            let mut card_switched = false;
             let run = || {
                 // The switch (and the simreset / zte_topsw_mdm restart after it) does
                 // not go through core: tell it first, so a network-mode change still
                 // confirming is not rolled back over the new card (D40). Best effort.
                 interrupt();
+                // Dual-SIM (DSDS, the global device): only a card in the slot data is on gets
+                // the reset and the wait for identity. Off or standby, the modem does not read
+                // the card again, so the identity never moves and waiting for it ended in a
+                // reboot for nothing (10-22, twice). Slot 2 counts as the data slot only on a
+                // positive read (dual-slot-removable.md §2).
+                // The IMSI the stock stack reports now; the switch has landed once it changes.
+                // Read first, then the slots, as always (hosts count these reads).
+                let (old_imsi, _) = ubus_sim_identity(h, slot);
+                let role = slot_role(h, slot);
+                let other_slot = !role.data;
+                // before the enable, so core knows whether the data card is about to move
                 h.switch_event(SwitchEvent::Leaving {
                     target: iccid.clone(),
+                    slot,
+                    data_slot: role.data,
                 });
-                // The IMSI the stock stack reports now; the switch has landed once it changes.
-                let (old_imsi, _) = ubus_sim_identity(h);
-                // Dual-SIM (DSDS, the global device): the eSIM card sits in slot 1 (the
-                // removable slot). When the modem has slot 1 switched off or data on the
-                // other slot, it does not re-read the card, so the identity never moves
-                // and waiting for it ends in a reboot for nothing (10-22, twice).
-                let other_slot = esim_slot_idle(h);
+                // the role may change under the switch (R7/D9): re-read before every step
+                // with side effects; a single-slot answer cannot change
+                let still = || !role.dual || still_ours(h, &eids, slot, eid.as_deref());
                 // Highest pending notification before the enable: anything above it
                 // afterwards is this switch's own.
                 let seq_before = h
@@ -1820,27 +2651,67 @@ impl Esim {
                 loop {
                     attempt += 1;
                     job.lock().unwrap().attempts = attempt;
-                    let res = contained(|| {
-                        h.lpac(&["profile", "enable", &iccid], LPAC_TIMEOUT_FAST)
-                            .map(|_| ())
+                    // M1: the enable goes out only on the card picked (its EID read under the
+                    // enable's own hold). The first try ends on anything but a match; from the
+                    // second on (that card already answered catBusy) a card that could not be
+                    // confirmed skips this try and waits like a busy one.
+                    let sent = contained(|| {
+                        Ok(on.card.write_on(
+                            slot,
+                            want_eid.as_deref(),
+                            &["profile", "enable", &iccid],
+                            LPAC_TIMEOUT_FAST,
+                        ))
                     });
-                    let card_t = h.now();
-                    let readback = read_profiles_retry(h);
-                    let card = readback
-                        .as_ref()
-                        .map_or(CardSays::Unknown, |l| target_state(l, &iccid));
-                    if let Some(l) = readback {
-                        // the list the UIs fall back on while the card settles (R4)
-                        list.lock().unwrap().last = Some((l, h.now()));
-                    }
-                    card_s = h.now().saturating_duration_since(card_t).as_secs();
-                    if let Err(e) = &res {
-                        eprintln!(
-                            "esim: profile enable {iccid} (try {attempt}): {e}; card says {card:?}"
-                        );
-                    }
-                    let EnableOutcome::Failed { busy, msg } = decide_enable(&res, card) else {
-                        break;
+                    let res = match sent {
+                        Ok(Err(Refused::Unconfirmed)) if attempt > 1 => None,
+                        Ok(Err(r)) => {
+                            if let Refused::CardChanged(e) = &r {
+                                card_changed(&eids, &list, h, slot, key.1, e);
+                            }
+                            eprintln!("esim: switch {iccid} (try {attempt}): {}", r.message(slot));
+                            h.wake(false);
+                            return finish_job_with(
+                                &job,
+                                &running,
+                                Err(r.message(slot)),
+                                false,
+                                r.reason(),
+                            );
+                        }
+                        Ok(Ok(r)) => Some(r.map(|_| ())),
+                        Err(panicked) => Some(Err(panicked)),
+                    };
+                    let unconfirmed = res.is_none();
+                    let (busy, msg) = match res {
+                        None => {
+                            eprintln!("esim: switch {iccid} (try {attempt}): the card in slot {slot} could not be confirmed; not sent, waiting");
+                            (true, Refused::Unconfirmed.message(slot))
+                        }
+                        Some(res) => {
+                            let card_t = h.now();
+                            let readback = read_profiles_retry(h);
+                            let card = readback
+                                .as_ref()
+                                .map_or(CardSays::Unknown, |l| target_state(l, &iccid));
+                            if let Some(l) = readback {
+                                // the list the UIs fall back on while the card settles (R4)
+                                let mut c = list.lock().unwrap();
+                                c.last = Some((l, h.now()));
+                                c.of = key;
+                            }
+                            card_s = h.now().saturating_duration_since(card_t).as_secs();
+                            if let Err(e) = &res {
+                                eprintln!(
+                                    "esim: profile enable {iccid} (try {attempt}): {e}; card says {card:?}"
+                                );
+                            }
+                            let EnableOutcome::Failed { busy, msg } = decide_enable(&res, card)
+                            else {
+                                break;
+                            };
+                            (busy, msg)
+                        }
                     };
                     let gap = busy_gap(attempt, job_id);
                     let past = h.now().saturating_duration_since(busy_t) + gap >= BUSY_TOTAL;
@@ -1850,6 +2721,10 @@ impl Esim {
                             (true, true) => (
                                 "cancelled",
                                 format!("{msg} — retries stopped after {attempt} tries"),
+                            ),
+                            (true, false) if unconfirmed => (
+                                Refused::Unconfirmed.reason(),
+                                format!("{msg} — still not confirmed after {attempt} tries"),
                             ),
                             (true, false) => (
                                 "card_busy",
@@ -1878,9 +2753,11 @@ impl Esim {
                         finish_job_with(
                             &job,
                             &running,
-                            Err(format!(
-                                "card is busy (catBusy) — retries stopped after {attempt} tries"
-                            )),
+                            Err(if unconfirmed {
+                                format!("{msg} — retries stopped after {attempt} tries")
+                            } else {
+                                format!("card is busy (catBusy) — retries stopped after {attempt} tries")
+                            }),
                             false,
                             "cancelled",
                         );
@@ -1889,20 +2766,29 @@ impl Esim {
                 }
                 job.lock().unwrap().message = "switching".into();
                 h.switch_event(SwitchEvent::CardSwitched);
+                // this switch's notifications are on this card
+                receipts.lock().unwrap().slot = slot;
+                // the card's ICCID moves now: its new generation is the same eUICC
+                card_switched = true;
+                eids.lock().unwrap_or_else(|e| e.into_inner()).switched = Some((slot, h.now()));
                 // Card-local and quick, so done on both paths below (the reboot one
                 // can't come back to it).
                 let to_send = prune_notifications(h, seq_before);
 
-                if other_slot {
+                // the slot stopped being the data slot (or lost the card) while the card was busy:
+                // the same as a standby slot (R7/D9)
+                let moved = !other_slot && !still();
+                if other_slot || moved {
                     eprintln!(
-                        "esim: switch {iccid}: card {card_s} s; slot 1 is off or data is on the other slot, nothing to wait for"
+                        "esim: switch {iccid}: card {card_s} s; slot {slot} is off or not the data slot{}, nothing to reset or wait for",
+                        if moved { " any more" } else { "" }
                     );
                     list.lock().unwrap().switched_at = Some(h.now());
                     finish_job_with(
                         &job,
                         &running,
                         Ok(format!(
-                            "switched on the card ({card_s} s) — the eSIM slot is off or not the data slot, so data stays where it is"
+                            "switched on the card ({card_s} s) — the eSIM slot is off or not the data slot, so data stays where it is; the card takes effect after a restart"
                         )),
                         false,
                         "inactive_slot",
@@ -1916,7 +2802,41 @@ impl Esim {
                 // the card again, then restart only zte_topsw_mdm so userspace does too; the
                 // data call follows by itself. A reboot remains the fallback below.
                 if h.exists(QMI_PROBE) {
-                    let _ = h.sh(&format!("{QMI_PROBE} simreset"), SIMRESET_TIMEOUT);
+                    let reset = if slot == 1 {
+                        format!("{QMI_PROBE} simreset")
+                    } else {
+                        format!("{QMI_PROBE} simreset {slot}")
+                    };
+                    // the reset's own lock decides (E2): without it nothing more is done to the
+                    // modem, and above all no reboot
+                    if on.card.probe(&reset, SIMRESET_TIMEOUT).is_err() {
+                        eprintln!("esim: switch {iccid}: card {card_s} s; the card lock is unavailable: no reset, nothing restarted");
+                        list.lock().unwrap().switched_at = Some(h.now());
+                        h.wake(false);
+                        finish_job_with(
+                            &job,
+                            &running,
+                            Ok(format!(
+                                "switched on the card ({card_s} s), but the card lock is unavailable, so the modem was not reset — the card takes effect after a restart"
+                            )),
+                            false,
+                            Refused::Lock.reason(),
+                        );
+                        return;
+                    }
+                }
+                if !still() {
+                    eprintln!("esim: switch {iccid}: slot {slot} is no longer the data slot: the stack is not restarted");
+                    list.lock().unwrap().switched_at = Some(h.now());
+                    h.wake(false);
+                    finish_job_with(
+                        &job,
+                        &running,
+                        Ok(format!("switched on the card ({card_s} s) — slot {slot} is no longer the data slot, so data stays where it is; the card takes effect after a restart")),
+                        false,
+                        "inactive_slot",
+                    );
+                    return;
                 }
                 let _ = h.sh(&format!("{MDM_INITD} restart"), MDM_RESTART_TIMEOUT);
 
@@ -1926,7 +2846,7 @@ impl Esim {
                 let mut converged = false;
                 while h.now().saturating_duration_since(t) < IDENTITY_WAIT {
                     h.sleep(IDENTITY_POLL);
-                    if switch_converged(h, &iccid, &old_imsi) {
+                    if switch_converged(h, slot, &iccid, &old_imsi) {
                         converged = true;
                         break;
                     }
@@ -1934,7 +2854,7 @@ impl Esim {
                 if !converged {
                     let g = h.now();
                     while h.now().saturating_duration_since(g) < IDENTITY_GRACE {
-                        if switch_converged(h, &iccid, &old_imsi) {
+                        if switch_converged(h, slot, &iccid, &old_imsi) {
                             converged = true;
                             break;
                         }
@@ -1981,6 +2901,20 @@ impl Esim {
                             )),
                             false,
                             "identity_stuck",
+                        );
+                        return;
+                    }
+                    if !still() {
+                        eprintln!(
+                            "esim: switch {iccid}: identity not back after {ident_s} s, but slot {slot} is no longer the data slot: not rebooting"
+                        );
+                        h.wake(false);
+                        finish_job_with(
+                            &job,
+                            &running,
+                            Ok(format!("switched on the card — slot {slot} is no longer the data slot, so nothing was restarted")),
+                            false,
+                            "inactive_slot",
                         );
                         return;
                     }
@@ -2054,6 +2988,12 @@ impl Esim {
                 let j = job.lock().unwrap();
                 (j.reason.clone(), j.rebooting)
             };
+            // the card may answer QMI error 80 for a while: no "plain card" verdict meanwhile.
+            // Only once the card took the profile: a switch refused before its enable (another
+            // card, an unconfirmed one, the lock) must not hand that card's EID to the next one.
+            if card_switched {
+                eids.lock().unwrap_or_else(|e| e.into_inner()).switched = Some((slot, h.now()));
+            }
             h.switch_event(SwitchEvent::Ended { reason, rebooting });
         });
         started_reply(job_id)
@@ -2083,16 +3023,29 @@ impl Esim {
         if !acceptable(&conf) {
             return refuse(400, "invalid confirmation code");
         }
+        if let Some(r) = self.lock_refusal() {
+            return r;
+        }
+        let pick = match self.pick(named(&v).as_deref()) {
+            Ok(p) => p,
+            Err(reply) => return reply,
+        };
+        if let Some(r) = self.unsettled() {
+            return r;
+        }
         let Some(job_id) = self.try_start_job("download", "") else {
             return busy_reply();
         };
         let job = Arc::clone(&self.job);
         let running = Arc::clone(&self.running);
-        let h = Arc::clone(&self.host);
+        let on = self.on(pick.slot);
         let receipts = Arc::clone(&self.receipts);
+        let (eids, list) = (Arc::clone(&self.eids), Arc::clone(&self.list));
         std::thread::spawn(move || {
-            let h: &dyn Host = &*h;
+            let h: &dyn Host = &*on;
             h.wake(true);
+            // a write the card check refused: nothing was sent (its reason for the job)
+            let mut refused = None;
             let res = contained(|| {
                 let mut args = vec!["profile", "download", "-a", &code];
                 if !conf.is_empty() {
@@ -2102,15 +3055,31 @@ impl Esim {
                 // reading it back: the profile may well have landed (`settle_write`).
                 let w = h
                     .lpac(&["profile", "list"], LPAC_TIMEOUT_FAST)
-                    .map(|l| json!({"kind": "download", "before": iccids_of(&l)}));
+                    .map(|l| tag_record(json!({"kind": "download", "before": iccids_of(&l)}), &pick));
                 if let Ok(w) = &w {
-                    h.note_write(Some(w));
+                    if !h.note_write(Some(w)) {
+                        return Err(NOT_RECORDED.to_string());
+                    }
                 }
+                // M1: sent only to the card picked (the activation code is single-use); refused,
+                // nothing went out, so the record goes too (never `settle_write`'s "unknown")
+                let want = pick.card.as_ref().map(|(_, e)| e.as_str());
+                let answer = match on.card.write_on(pick.slot, want, &args, LPAC_TIMEOUT_NET) {
+                    Ok(a) => a,
+                    Err(r) => {
+                        h.note_write(None);
+                        if let Refused::CardChanged(e) = &r {
+                            card_changed(&eids, &list, h, pick.slot, pick.generation, e);
+                        }
+                        let msg = r.message(pick.slot);
+                        eprintln!("esim: download: {msg}");
+                        refused = Some(r);
+                        return Err(msg);
+                    }
+                };
                 // lpac's error (its stderr tail, the server's answer) goes to the UIs
                 // and the log: never with the codes in it.
-                let answer = h
-                    .lpac(&args, LPAC_TIMEOUT_NET)
-                    .map_err(|e| hide_codes(e, &[&code, &conf]));
+                let answer = answer.map_err(|e| hide_codes(e, &[&code, &conf]));
                 let done = match (answer, &w) {
                     (Ok(_), _) => Ok("profile downloaded".to_string()),
                     (Err(e), Ok(w)) => settle_write(h, w, &e),
@@ -2123,12 +3092,19 @@ impl Esim {
                 // Superseded enable/disable ones go first, so `-a` doesn't send
                 // stale state changes late.
                 if send_receipts(h, &AtomicBool::new(false), h.now() + RECEIPT_ROUND_MAX).left > 0 {
+                    receipts.lock().unwrap().slot = pick.slot;
                     arm_receipts(&receipts, h.now(), RECEIPT_FIRST);
                 }
                 Ok(msg)
             });
             h.wake(false);
-            finish_job(&job, &running, res, false);
+            finish_job_with(
+                &job,
+                &running,
+                res,
+                false,
+                refused.as_ref().map_or("", Refused::reason),
+            );
         });
         started_reply(job_id)
     }
@@ -2146,8 +3122,19 @@ impl Esim {
         if self.busy() {
             return busy_reply();
         }
-        let list = match self.host.lpac(&["profile", "list"], LPAC_TIMEOUT_FAST) {
+        if let Some(r) = self.lock_refusal() {
+            return r;
+        }
+        let pick = match self.pick(named(&v).as_deref()) {
+            Ok(p) => p,
+            Err(reply) => return reply,
+        };
+        if let Some(r) = self.unsettled() {
+            return r;
+        }
+        let list = match self.host.lpac_on(pick.slot, &["profile", "list"], LPAC_TIMEOUT_FAST) {
             Ok(list) => list,
+            Err(why) if why == CARD_LOCK_ERR => return refuse(409, Refused::Lock.reason()),
             Err(why) => return (502, json!({"ok": false, "error": why})),
         };
         let entry = list
@@ -2169,45 +3156,87 @@ impl Esim {
         };
         let job = Arc::clone(&self.job);
         let running = Arc::clone(&self.running);
-        let h = Arc::clone(&self.host);
+        let on = self.on(pick.slot);
         let receipts = Arc::clone(&self.receipts);
+        let (eids, list) = (Arc::clone(&self.eids), Arc::clone(&self.list));
         std::thread::spawn(move || {
-            let h: &dyn Host = &*h;
+            let h: &dyn Host = &*on;
             h.wake(true);
+            let mut refused = None;
             let res = contained(|| {
-                let w = json!({"kind": "delete", "iccid": iccid});
-                h.note_write(Some(&w));
-                let done = match h.lpac(&["profile", "delete", &iccid], LPAC_TIMEOUT_FAST) {
+                let w = tag_record(json!({"kind": "delete", "iccid": iccid}), &pick);
+                if !h.note_write(Some(&w)) {
+                    return Err(NOT_RECORDED.to_string());
+                }
+                // M1: deleted only on the card picked; refused, nothing went out
+                let want = pick.card.as_ref().map(|(_, e)| e.as_str());
+                let answer = match on.card.write_on(
+                    pick.slot,
+                    want,
+                    &["profile", "delete", &iccid],
+                    LPAC_TIMEOUT_FAST,
+                ) {
+                    Ok(a) => a,
+                    Err(r) => {
+                        h.note_write(None);
+                        if let Refused::CardChanged(e) = &r {
+                            card_changed(&eids, &list, h, pick.slot, pick.generation, e);
+                        }
+                        let msg = r.message(pick.slot);
+                        eprintln!("esim: delete: {msg}");
+                        refused = Some(r);
+                        return Err(msg);
+                    }
+                };
+                let done = match answer {
                     Ok(_) => Ok("profile deleted".to_string()),
                     Err(e) => settle_write(h, &w, &e),
                 };
                 h.note_write(None);
                 let msg = done?;
                 if send_receipts(h, &AtomicBool::new(false), h.now() + RECEIPT_ROUND_MAX).left > 0 {
+                    receipts.lock().unwrap().slot = pick.slot;
                     arm_receipts(&receipts, h.now(), RECEIPT_FIRST);
                 }
                 Ok(msg)
             });
             h.wake(false);
-            finish_job(&job, &running, res, false);
+            finish_job_with(
+                &job,
+                &running,
+                res,
+                false,
+                refused.as_ref().map_or("", Refused::reason),
+            );
         });
         started_reply(job_id)
     }
     /// POST /api/esim/notifications/process: send every pending notification to its
     /// SM-DP+ and clear it from the card.
-    pub fn notifications_process(&self, _body: &[u8]) -> (u16, Value) {
+    pub fn notifications_process(&self, body: &[u8]) -> (u16, Value) {
+        let eid = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|v| named(&v));
+        if let Some(r) = self.lock_refusal() {
+            return r;
+        }
+        let pick = match self.pick(eid.as_deref()) {
+            Ok(p) => p,
+            Err(reply) => return reply,
+        };
         let Some(job_id) = self.try_start_job("notifications", "") else {
             return busy_reply();
         };
         let job = Arc::clone(&self.job);
         let running = Arc::clone(&self.running);
-        let h = Arc::clone(&self.host);
+        let h = self.on(pick.slot);
         let receipts = Arc::clone(&self.receipts);
         std::thread::spawn(move || {
             let h: &dyn Host = &*h;
             let res = contained(|| {
                 let sent = send_receipts(h, &AtomicBool::new(false), h.now() + RECEIPT_ROUND_MAX);
                 if sent.left > 0 {
+                    receipts.lock().unwrap().slot = pick.slot;
                     arm_receipts(&receipts, h.now(), RECEIPT_FIRST);
                 } else {
                     idle_receipts(&receipts);
@@ -2282,6 +3311,27 @@ fn hide_codes(err: String, secrets: &[&str]) -> String {
         .fold(err, |e, c| e.replace(c, "[code]"))
 }
 
+/// An answer about one card: on a dual-slot unit it says which (slot, EID when known); the
+/// single-slot unit's answers stay as they were.
+fn with_card(mut data: Value, p: &Pick) -> Value {
+    if p.dual {
+        data["slot"] = json!(p.slot);
+        data["eid"] = p.card.as_ref().map_or(Value::Null, |(_, e)| json!(e));
+    }
+    data
+}
+
+/// A write record names its card (R10/D12): the EID when known, the slot when not slot 1.
+fn tag_record(mut w: Value, p: &Pick) -> Value {
+    if let Some((_, e)) = &p.card {
+        w["eid"] = json!(e);
+    }
+    if p.slot != 1 {
+        w["slot"] = json!(p.slot);
+    }
+    w
+}
+
 /// lpac answered `err` on write `w`: settle it from the card.
 fn settle_write(h: &dyn Host, w: &Value, err: &str) -> Result<String, String> {
     let kind = w["kind"].as_str().unwrap_or("write");
@@ -2312,13 +3362,93 @@ impl Esim {
             return;
         };
         let kind = w["kind"].as_str().unwrap_or("write").to_owned();
+        if kind == "unknown" {
+            // the record was unreadable (moved aside): nothing to compare the card with
+            if self.try_start_job("write", "").is_some() {
+                self.host.note_write(None);
+                finish_job(
+                    &self.job,
+                    &self.running,
+                    Err("a write was in flight when the core stopped, but its record could not be read: check the profile list".into()),
+                    false,
+                );
+            }
+            return;
+        }
+        if let Some(slot) = self.locate(&w) {
+            self.settle_on(w, slot);
+            return;
+        }
+        // its card is not here, or not identified yet (R10/D12): wait for it without holding
+        // the job slot; new writes are refused meanwhile (`unsettled`)
+        let me = self.handle();
+        std::thread::spawn(move || {
+            for _ in 0..LOCATE_TRIES {
+                me.host.sleep(SETTLE_EVERY);
+                if let Some(slot) = me.locate(&w) {
+                    me.settle_on(w, slot);
+                    return;
+                }
+            }
+            eprintln!("esim: interrupted {kind}: its card did not turn up; the record stays for the next start");
+        });
+    }
+
+    /// The same engine (every part is shared).
+    fn handle(&self) -> Esim {
+        Esim {
+            job: Arc::clone(&self.job),
+            running: Arc::clone(&self.running),
+            cancel: Arc::clone(&self.cancel),
+            host: Arc::clone(&self.host),
+            list: Arc::clone(&self.list),
+            receipts: Arc::clone(&self.receipts),
+            eids: Arc::clone(&self.eids),
+            reread_at: Arc::clone(&self.reread_at),
+        }
+    }
+
+    /// The slot holding a write record's card: by its EID; an older record (no EID) goes to the
+    /// only card on a single-slot unit, else the only eSIM card. `None`: not here (yet).
+    fn locate(&self, w: &Value) -> Option<u8> {
+        let slots = self.host.card_slots();
+        if let Some(e) = w["eid"].as_str() {
+            let at = slots
+                .iter()
+                .find(|&&(s, g)| self.eid_known(s, g) == Some(EidAnswer::Found(e.to_string())));
+            if at.is_none() {
+                for &(s, g) in &slots {
+                    let _ = self.eid_of_slot(s, g);
+                }
+            }
+            return at.map(|x| x.0);
+        }
+        self.pick(None).ok().map(|p| p.slot)
+    }
+
+    /// A write cut off by a restart whose card is not here: a new write would replace its
+    /// record, so it waits (409) until that card is back and the write is settled.
+    fn unsettled(&self) -> Option<Reply> {
+        let w = self.host.pending_write()?;
+        if w["eid"].is_null() || self.locate(&w).is_some() {
+            return None;
+        }
+        Some(refuse(
+            409,
+            "a write cut off by a restart is not settled yet and its eSIM card is not here: put that card back in first",
+        ))
+    }
+
+    /// Settle the interrupted write `w` on the card in `slot`.
+    fn settle_on(&self, w: Value, slot: u8) {
+        let kind = w["kind"].as_str().unwrap_or("write").to_owned();
         let iccid = w["iccid"].as_str().unwrap_or("").to_owned();
         let Some(_) = self.try_start_job(&kind, &iccid) else {
             return;
         };
         let job = Arc::clone(&self.job);
         let running = Arc::clone(&self.running);
-        let h = Arc::clone(&self.host);
+        let h = self.on(slot);
         std::thread::spawn(move || {
             let h: &dyn Host = &*h;
             let mut seen = None;
@@ -2349,9 +3479,51 @@ impl Esim {
     }
 }
 
+/// The in-flight write record, kept before lpac touches the card: whole file, fsync, rename,
+/// fsync of the directory, so a power cut right after the write starts still finds it.
+fn write_record(p: &Path, w: &Value) -> std::io::Result<()> {
+    // before lpac touches the card: fsync the file and its directory (P-3, P-6)
+    luyaz_persist::write(p, w.to_string().as_bytes(), luyaz_persist::Tier::Durable)
+}
+
+/// The record a previous run left. Missing → `None`. A record that cannot be read or parsed
+/// is not "nothing in flight": it is moved to `.corrupt-<unix>` and comes back as
+/// `{"kind":"unknown"}`, so the owner is told to check the profile list (11-12).
+fn read_record(p: &Path, unix: u64) -> Option<Value> {
+    use luyaz_persist::{Load, Parsed};
+    let parse = |b: &[u8]| match serde_json::from_slice::<Value>(b) {
+        Ok(v) if v["kind"].is_string() => Parsed::Ok(v),
+        Ok(_) => Parsed::Corrupt("no kind".into()),
+        Err(e) => Parsed::Corrupt(e.to_string()),
+    };
+    match luyaz_persist::load_at(p, parse, unix) {
+        Load::Missing => None,
+        Load::Ok(v) => Some(v),
+        Load::Corrupt { why, moved_to } => {
+            eprintln!("esim: write record {}: {why}: moved to {}", p.display(), moved_to.display());
+            Some(json!({"kind": "unknown"}))
+        }
+        // could not read it (or move it): it may hold a write in flight, so not "nothing"
+        Load::Newer(e) => {
+            eprintln!("esim: write record {}: {e}", p.display());
+            Some(json!({"kind": "unknown"}))
+        }
+        Load::Io(e) => {
+            eprintln!("esim: write record {}: {e}", p.display());
+            Some(json!({"kind": "unknown"}))
+        }
+    }
+}
+
+/// A download or delete refused because its in-flight record could not be kept.
+const NOT_RECORDED: &str =
+    "could not keep a record of the write before starting it (is /data full?); nothing was sent to the card";
+
 /// Settling an interrupted write right after boot: the card may need a while.
 const SETTLE_TRIES: u32 = 6;
 const SETTLE_EVERY: Duration = Duration::from_secs(20);
+/// Waiting for the card of an interrupted write to turn up: 10 min, then the next start.
+const LOCATE_TRIES: u32 = 30;
 
 /* -------------------------------------------------------------- *
  *  Job lifecycle
@@ -2769,10 +3941,42 @@ mod tests {
         data_slot: &'static str,
         /// each lpac run takes this long (real time), to make calls overlap
         lpac_ms: u64,
+        /// dual-slot (T4): the slots with a card and their generation (empty = the default one)
+        slots: Vec<(u8, u64)>,
+        /// `qmi_uim_probe eid 1` / `eid 2` output
+        eid_out: [&'static str; 2],
+        /// `sim2_provision_state` ("" = absent); set, slot 2's IMSI is the one that moves
+        sim2_provision: &'static str,
+        /// `current_sim_slot` once the first enable ran ("" = unchanged)
+        data_slot_after_enable: &'static str,
+        /// `get_sim_info` answers nothing
+        sim_info_broken: bool,
+        /// the card table sees slot 2's generation go up with every enable (a profile switch
+        /// gives the card a new ICCID)
+        bump_on_enable: bool,
+        /// `current_sim_slot` once a `simreset` ran ("" = unchanged)
+        data_slot_after_reset: &'static str,
+        /// `current_sim_slot` once the stack restart ran ("" = unchanged)
+        data_slot_after_restart: &'static str,
         /// lpac runs and probe calls going on right now, and the most seen at once
         on_card: std::sync::atomic::AtomicU32,
         most_on_card: std::sync::atomic::AtomicU32,
+        /// the card lock as `lock_card` answers it (`Taken` only when not waiting)
+        lock: Mutex<FakeLock>,
+        /// …or decided from the state at each attempt (wins over `lock`)
+        lock_rule: Option<fn(&FakeState) -> FakeLock>,
+        /// no lpac bundle
+        not_installed: bool,
         state: Mutex<FakeState>,
+    }
+
+    /// The card lock in the fake (esim-card-guard.md §5).
+    #[derive(Default, Clone, Copy, Debug, PartialEq)]
+    pub(super) enum FakeLock {
+        #[default]
+        Free,
+        Taken,
+        Broken,
     }
 
     #[derive(Default)]
@@ -2810,6 +4014,25 @@ mod tests {
         nickname_lost: bool,
         /// `profile nickname` also renames the first profile
         nickname_spills: bool,
+        /// the switch's steps as the host heard them
+        events: Vec<SwitchEvent>,
+        /// every write record kept
+        records: Vec<Value>,
+        /// card lock attempts, and those that found it broken
+        lock_calls: u32,
+        lock_broken_calls: u32,
+        /// what `card_lock_event` was told
+        lock_events: Vec<Option<String>>,
+        /// the EID probe's answers now (another card put in), instead of `eid_out`
+        eid_now: Option<[&'static str; 2]>,
+        /// the next EID probes' answers, one each, before `eid_now` / `eid_out`
+        eid_script: std::collections::VecDeque<&'static str>,
+        /// at the next `profile list`: these EID answers from then on, and slot 2's generation up
+        /// by this much (a card swapped after the request picked its card)
+        swap_at_list: Option<([&'static str; 2], u64)>,
+        gen_bump: u64,
+        /// the wake lock, as taken (true) and released
+        wakes: Vec<bool>,
     }
 
     pub(super) struct OnCard<'a>(&'a Fake);
@@ -2837,12 +4060,79 @@ mod tests {
 
     impl Host for Fake {
         fn installed(&self) -> bool {
-            true
+            !self.not_installed
+        }
+        fn lock_card(&self, wait: bool) -> Result<Option<std::fs::File>, LockErr> {
+            let mut s = self.state.lock().unwrap();
+            s.lock_calls += 1;
+            let l = match self.lock_rule {
+                Some(rule) => rule(&s),
+                None => *self.lock.lock().unwrap(),
+            };
+            match l {
+                FakeLock::Free => Ok(None),
+                FakeLock::Taken if !wait => Err(LockErr::Taken),
+                FakeLock::Taken => Ok(None),
+                FakeLock::Broken => {
+                    s.lock_broken_calls += 1;
+                    Err(LockErr::Broken(
+                        "open /var/run/luyaz-esim.lock: Read-only file system (os error 30)".into(),
+                    ))
+                }
+            }
+        }
+        fn card_lock_event(&self, broken: Option<&str>) {
+            self.state
+                .lock()
+                .unwrap()
+                .lock_events
+                .push(broken.map(str::to_owned));
+        }
+        fn lpac_on(&self, slot: u8, args: &[&str], t: Duration) -> Result<Value, String> {
+            let r = self.lpac(args, t);
+            if slot != 1 {
+                let mut s = self.state.lock().unwrap();
+                if let Some(l) = s.log.last_mut() {
+                    l.push_str(&format!(" UIM_SLOT={slot}"));
+                }
+            }
+            r
+        }
+        fn card_slots(&self) -> Vec<(u8, u64)> {
+            if self.slots.is_empty() {
+                return vec![(1, 0)];
+            }
+            let st = self.state.lock().unwrap();
+            let (n, bump) = (u64::from(st.enables), st.gen_bump);
+            drop(st);
+            self.slots
+                .iter()
+                .map(|&(s, g)| {
+                    let g = if s == 2 { g + bump } else { g };
+                    (
+                        s,
+                        if self.bump_on_enable && s == 2 {
+                            g + n
+                        } else {
+                            g
+                        },
+                    )
+                })
+                .collect()
+        }
+        fn switch_event(&self, ev: SwitchEvent) {
+            self.state.lock().unwrap().events.push(ev);
         }
         fn lpac(&self, args: &[&str], _t: Duration) -> Result<Value, String> {
             let _on = self.on_card();
             let mut s = self.state.lock().unwrap();
             s.log.push(format!("lpac {}", args.join(" ")));
+            if args == ["profile", "list"] {
+                if let Some((now, bump)) = s.swap_at_list.take() {
+                    s.eid_now = Some(now);
+                    s.gen_bump += bump;
+                }
+            }
             match args {
                 ["profile", "list"] if s.list_fails > 0 => {
                     s.list_fails -= 1;
@@ -2923,6 +4213,19 @@ mod tests {
             if cmd.contains("get_sync_info") {
                 return r#"{"noSyncModuleName":"sync success"}"#.into();
             }
+            if let Some(n) = cmd.split("qmi_uim_probe eid ").nth(1) {
+                if let Some(o) = s.eid_script.pop_front() {
+                    return o.to_string();
+                }
+                let i = usize::from(n.starts_with('2'));
+                return s.eid_now.unwrap_or(self.eid_out)[i].to_string();
+            }
+            if cmd.contains("qmi_uim_probe simreset") && cmd.ends_with("2>&1") {
+                return "[power_down] OK (qmi_error=0)\n[power_up] OK (qmi_error=0)\n".into();
+            }
+            if cmd.contains("get_sim_info") && self.sim_info_broken {
+                return String::new();
+            }
             if cmd.contains("get_sim_info") {
                 // the slot read before the switch is not an identity read
                 if !cmd.ends_with("# slots") {
@@ -2935,11 +4238,26 @@ mod tests {
                     "440100000000001"
                 };
                 let mut v = json!({"sim_imsi": imsi, "sim_iccid": ""});
+                if !self.sim2_provision.is_empty() {
+                    v = json!({"sim_imsi": "440100000000009", "sim_iccid": "", "sim2_imsi": imsi, "sim2_iccid": "",
+                               "sim2_provision_state": self.sim2_provision});
+                }
                 if !self.sim1_provision.is_empty() {
                     v["sim1_provision_state"] = self.sim1_provision.into();
                 }
-                if !self.data_slot.is_empty() {
-                    v["current_sim_slot"] = self.data_slot.into();
+                let reset = s.log.iter().any(|l| l.contains("simreset"));
+                let restarted = s.log.iter().any(|l| l.contains("zte_topsw_mdm restart"));
+                let data = if !self.data_slot_after_restart.is_empty() && restarted {
+                    self.data_slot_after_restart
+                } else if !self.data_slot_after_reset.is_empty() && reset {
+                    self.data_slot_after_reset
+                } else if !self.data_slot_after_enable.is_empty() && s.enables > 0 {
+                    self.data_slot_after_enable
+                } else {
+                    self.data_slot
+                };
+                if !data.is_empty() {
+                    v["current_sim_slot"] = data.into();
                 }
                 return v.to_string();
             }
@@ -2961,7 +4279,9 @@ mod tests {
             let i = (s.net_probes - 1).min(self.net.len().saturating_sub(1));
             self.net.get(i).copied().unwrap_or(NetProbe::NoSource)
         }
-        fn wake(&self, _hold: bool) {}
+        fn wake(&self, hold: bool) {
+            self.state.lock().unwrap().wakes.push(hold);
+        }
         fn sleep(&self, d: Duration) {
             let mut s = self.state.lock().unwrap();
             s.slept += d;
@@ -2979,12 +4299,35 @@ mod tests {
         fn wall_unix(&self) -> u64 {
             1_000_000
         }
-        fn note_write(&self, w: Option<&Value>) {
-            self.state.lock().unwrap().pending = w.cloned();
+        fn note_write(&self, w: Option<&Value>) -> bool {
+            let mut s = self.state.lock().unwrap();
+            if let Some(w) = w {
+                s.records.push(w.clone());
+            }
+            s.pending = w.cloned();
+            true
         }
         fn pending_write(&self) -> Option<Value> {
             self.state.lock().unwrap().pending.clone()
         }
+    }
+
+    #[test]
+    fn the_write_record_is_kept_whole_and_a_bad_one_is_not_nothing() {
+        let d = std::env::temp_dir().join(format!("esim-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("esim-pending.json");
+        assert_eq!(read_record(&p, 7), None, "missing: nothing in flight");
+        let w = json!({"kind": "delete", "iccid": "8986"});
+        write_record(&p, &w).unwrap();
+        assert_eq!(read_record(&p, 7), Some(w.clone()));
+        std::fs::write(&p, "{\"kind\":").unwrap();
+        assert_eq!(read_record(&p, 7), Some(json!({"kind": "unknown"})));
+        assert!(!p.exists() && d.join("esim-pending.json.corrupt-7").exists());
+        // the record cannot be kept (its directory is gone): the write is refused
+        assert!(write_record(&d.join("gone").join("esim-pending.json"), &w).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn write_job(e: &Esim) -> JobState {
@@ -3665,6 +5008,83 @@ mod tests {
         assert!(fake.state.lock().unwrap().rebooted);
     }
 
+    /// A command that aims at a card slot other than 1: `UIM_SLOT=<n>` with n≠1, or a
+    /// `qmi_uim_probe` subcommand followed by a slot argument other than 1.
+    fn aims_past_slot1(cmd: &str) -> bool {
+        let env = cmd
+            .split_whitespace()
+            .filter_map(|w| w.strip_prefix("UIM_SLOT="))
+            .any(|n| n != "1");
+        let mut probe = cmd
+            .split_whitespace()
+            .skip_while(|w| !w.ends_with("qmi_uim_probe"))
+            .skip(1);
+        // `close <n> [slot]` names a logical channel first, then the slot
+        let sub = probe.next();
+        if sub == Some("close") {
+            probe.next();
+        }
+        env || probe
+            .next()
+            .is_some_and(|a| a.parse::<u32>().is_ok_and(|n| n != 1))
+    }
+
+    #[test]
+    fn slot_aim_detector() {
+        assert!(!aims_past_slot1("sh /data/esim/qmi_uim_probe simreset"));
+        assert!(!aims_past_slot1("sh /data/esim/qmi_uim_probe simreset 1"));
+        assert!(!aims_past_slot1("sh /data/esim/qmi_uim_probe open 2>&1"));
+        assert!(!aims_past_slot1("lpac profile list UIM_SLOT=1"));
+        assert!(aims_past_slot1("sh /data/esim/qmi_uim_probe simreset 2"));
+        assert!(aims_past_slot1("sh /data/esim/qmi_uim_probe eid 2"));
+        assert!(aims_past_slot1("lpac profile list UIM_SLOT=2"));
+        assert!(!aims_past_slot1(
+            "/data/esim/qmi_uim_probe close 2 2>/dev/null"
+        ));
+        assert!(aims_past_slot1("/data/esim/qmi_uim_probe close 3 2 2>/dev/null"));
+        assert!(!aims_past_slot1("/data/esim/qmi_uim_probe close 3 1 2>/dev/null"));
+    }
+
+    /// Dual-slot regression contract (dual-slot-removable.md R6/D8 ②): on a single-slot
+    /// device (`get_sim_info` has no `sim1_provision_state` / `current_sim_slot`) nothing the
+    /// engine runs aims at slot 2 — switches that converge, that reboot, and the list read.
+    /// The slot reaches the `Host` (`lpac_on`, T4) and `Fake` logs any slot but 1 as
+    /// `UIM_SLOT=<n>`, so this covers lpac too. Do not change these assertions.
+    #[test]
+    fn a_single_slot_device_never_aims_at_slot_2() {
+        let runs = [
+            Fake {
+                enable_works: true,
+                converges: true,
+                ..Fake::default()
+            },
+            Fake {
+                enable_works: true,
+                converges: false,
+                no_data: true,
+                ..Fake::default()
+            },
+        ];
+        for f in runs {
+            let (_, fake) = switch_with(f);
+            let s = fake.state.lock().unwrap();
+            assert!(s.log.iter().any(|l| l.ends_with("simreset")), "{:?}", s.log);
+            let bad: Vec<_> = s.log.iter().filter(|l| aims_past_slot1(l)).collect();
+            assert!(bad.is_empty(), "{bad:?}");
+        }
+        let fake = Arc::new(Fake::default());
+        let e = Esim::new(fake.clone());
+        let _ = e.profiles();
+        let _ = e.status();
+        let s = fake.state.lock().unwrap();
+        assert!(
+            s.log.iter().any(|l| l.starts_with("lpac profile list")),
+            "{:?}",
+            s.log
+        );
+        assert!(!s.log.iter().any(|l| aims_past_slot1(l)), "{:?}", s.log);
+    }
+
     #[test]
     fn identity_past_the_deadline_reboots() {
         let (j, fake) = switch_with(Fake {
@@ -3991,5 +5411,1499 @@ mod tests {
                 .as_bytes(),
         );
         assert!(!format!("{r:?}").contains(CONF));
+    }
+
+    // ---- two card slots (docs/designs/dual-slot-removable.md §2, T4) ----
+
+    /// `qmi_uim_probe eid N 2>&1` on u60g 11-16 (EID shortened to fakes)
+    const EID_OUT: &str = "[uim] using node=3 port=82\n[open] channel=1 SW=9000\n[close] channel 1 released\n[es10c] GetEID response (21 bytes):\nEID=89049000000000123456780011223344\n";
+    const PLAIN_OUT: &str = "[uim] using node=3 port=82\n< OPEN_LOGICAL_CHANNEL (19 bytes):\n[result] FAILURE qmi_error=80\n[!] open channel rejected by modem (qmi_error=80)\n";
+    const EID2: &str = "89049000000000123456780011223344";
+
+    #[test]
+    fn the_eid_probe_answers_eid_plain_or_nothing() {
+        assert_eq!(parse_eid_probe(EID_OUT), Some(Ok(EID2.to_string())));
+        assert_eq!(parse_eid_probe(PLAIN_OUT), Some(Err(())));
+        assert_eq!(parse_eid_probe("[!] no UIM service on QRTR bus\n"), None);
+        assert_eq!(parse_eid_probe("EID=12\n"), None);
+        assert_eq!(parse_eid_probe(""), None);
+    }
+
+    /// u60g as found 11-16: a plain card in slot 1 (data), an eUICC in slot 2 (standby).
+    /// The owner's「重新读取」: only an off slot of a dual-slot unit, spaced, never under a job.
+    #[test]
+    fn reread_resets_only_an_off_slot() {
+        let body = |n: u8| format!(r#"{{"slot":{n}}}"#);
+        // u60g single mode: data on slot 1, slot 2 off
+        let fake = Arc::new(Fake { sim2_provision: "0", ..u60g() });
+        let e = Esim::new(fake.clone());
+        let (code, v) = e.reread(body(2).as_bytes());
+        assert_eq!(code, 200, "{v}");
+        assert!(fake.state.lock().unwrap().log.iter().any(|l| l.ends_with("qmi_uim_probe simreset 2 2>&1")));
+        // spaced: a second press right away is refused, the card is not cycled again
+        assert_eq!(e.reread(body(2).as_bytes()).1["error"], "too_soon");
+        fake.sleep(REREAD_GAP);
+        assert_eq!(e.reread(body(2).as_bytes()).0, 200);
+        // the data slot never
+        let (code, v) = e.reread(body(1).as_bytes());
+        assert_eq!((code, v["error"].as_str()), (409, Some("data_slot")));
+        assert_eq!(e.reread(br#"{"slot":3}"#).1["error"], "slot");
+        // not while a job holds the card
+        fake.sleep(REREAD_GAP);
+        e.running.store(true, Ordering::SeqCst);
+        assert_eq!(e.reread(body(2).as_bytes()).0, 409);
+        e.running.store(false, Ordering::SeqCst);
+        // dual mode: slot 2 is a provisioned standby slot (O-3)
+        let fake = Arc::new(u60g());
+        let e = Esim::new(fake.clone());
+        assert_eq!(e.reread(body(2).as_bytes()).1["error"], "standby_slot");
+        // data on slot 2 alone: slot 1 is the off one
+        let fake = Arc::new(Fake { data_slot: "2", sim1_provision: "0", ..u60g() });
+        let e = Esim::new(fake.clone());
+        assert_eq!(e.reread(body(2).as_bytes()).1["error"], "data_slot");
+        assert_eq!(e.reread(body(1).as_bytes()).0, 200);
+        // a single-slot unit has nothing to read again
+        let fake = Arc::new(Fake::default());
+        let e = Esim::new(fake.clone());
+        assert_eq!(e.reread(body(2).as_bytes()).1["error"], "single_slot");
+        assert!(!fake.state.lock().unwrap().log.iter().any(|l| l.contains("simreset")));
+    }
+
+    fn u60g() -> Fake {
+        Fake {
+            enable_works: true,
+            converges: true,
+            slots: vec![(1, 1), (2, 1)],
+            eid_out: [PLAIN_OUT, EID_OUT],
+            sim1_provision: "1",
+            sim2_provision: "1",
+            data_slot: "1",
+            ..Fake::default()
+        }
+    }
+
+    /// Read every slot's EID now; a second error 80 a minute later makes a plain card.
+    fn identify(e: &Esim) {
+        // a read `pick` started on its own thread holds the card meanwhile
+        for _ in 0..400 {
+            if e.eids.lock().unwrap().reading.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..2 {
+            for (s, g) in e.host.card_slots() {
+                read_eid(&e.host, &e.eids, &e.running, s, g);
+            }
+            e.host.sleep(EID_PLAIN_AFTER);
+        }
+    }
+
+    #[test]
+    fn a_plain_card_needs_two_error_80_a_minute_apart_and_none_after_a_switch() {
+        let e = Esim::new(Arc::new(u60g()));
+        read_eid(&e.host, &e.eids, &e.running, 1, 1);
+        assert_eq!(e.eid_known(1, 1), None, "one 80 is not enough");
+        read_eid(&e.host, &e.eids, &e.running, 1, 1);
+        assert_eq!(e.eid_known(1, 1), None, "nor two in a row");
+        e.host.sleep(EID_PLAIN_AFTER);
+        read_eid(&e.host, &e.eids, &e.running, 1, 1);
+        assert_eq!(e.eid_known(1, 1), Some(EidAnswer::NotEuicc));
+        read_eid(&e.host, &e.eids, &e.running, 2, 1);
+        assert_eq!(e.eid_known(2, 1), Some(EidAnswer::Found(EID2.into())));
+        // another generation: unknown again
+        assert_eq!(e.eid_known(2, 2), None);
+        // an eUICC settling after a switch on its slot can answer 80: not taken as plain
+        e.eids.lock().unwrap().switched = Some((1, e.host.now()));
+        e.eids.lock().unwrap().by_slot.remove(&1);
+        for _ in 0..3 {
+            read_eid(&e.host, &e.eids, &e.running, 1, 1);
+            e.host.sleep(EID_PLAIN_AFTER);
+        }
+        assert_eq!(e.eid_known(1, 1), None);
+        // under a job the card is not touched
+        e.running.store(true, Ordering::SeqCst);
+        let before = e.host.inner.card_slots();
+        assert_eq!(e.eid_of_slot(1, 9), EidAnswer::Later);
+        assert_eq!(before.len(), 2);
+    }
+
+    #[test]
+    fn which_card_a_request_is_for() {
+        let e = Esim::new(Arc::new(u60g()));
+        // two slots, not identified yet: an omitted eid waits
+        assert_eq!(e.pick(None).unwrap_err().0, 503);
+        identify(&e);
+        let p = e.pick(None).unwrap();
+        assert_eq!((p.slot, p.card.as_ref().map(|c| c.1.as_str()), p.dual), (2, Some(EID2), true));
+        assert_eq!(e.pick(Some(&EID2.to_lowercase())).unwrap().slot, 2);
+        assert_eq!(e.pick(Some("89049000000000000000000000000000")).unwrap_err().0, 404);
+        // two eSIM cards: one must be named
+        let two = Esim::new(Arc::new(Fake { eid_out: [EID_OUT.replace("11223344", "11112222").leak(), EID_OUT], ..u60g() }));
+        identify(&two);
+        assert_eq!(two.pick(None).unwrap_err().0, 400);
+        assert_eq!(two.pick(Some(EID2)).unwrap().slot, 2);
+        // no eSIM card in either slot
+        let none = Esim::new(Arc::new(Fake { eid_out: [PLAIN_OUT, PLAIN_OUT], ..u60g() }));
+        identify(&none);
+        assert_eq!(none.pick(None).unwrap_err().0, 404);
+        // one slot with a card (slot 2 only): that slot, identified or not
+        let one = Esim::new(Arc::new(Fake { slots: vec![(2, 4)], ..u60g() }));
+        assert_eq!(one.pick(None).unwrap().slot, 2);
+        // the single-slot unit: slot 1, as always
+        assert_eq!(Esim::new(Arc::new(Fake::default())).pick(None).unwrap(), Pick { slot: 1, generation: 0, card: None, dual: false });
+    }
+
+    /// T8: the UIs see an EID's tail only, so a card may be named by its slot (`@n`)
+    #[test]
+    fn a_card_named_by_its_slot() {
+        let e = Esim::new(Arc::new(u60g()));
+        assert_eq!(e.pick(Some("@2")).unwrap_err().0, 503, "not identified yet");
+        identify(&e);
+        assert_eq!(e.pick(Some("@2")).unwrap().card.map(|c| c.1), Some(EID2.to_string()));
+        assert_eq!(e.pick(Some("@1")).unwrap_err().0, 404, "slot 1 holds a plain card");
+        assert_eq!(e.pick(Some("@3")).unwrap_err().0, 404);
+        let two = Esim::new(Arc::new(Fake { eid_out: [EID_OUT.replace("11223344", "11112222").leak(), EID_OUT], ..u60g() }));
+        identify(&two);
+        assert_eq!(two.pick(Some("@1")).unwrap().slot, 1);
+        assert_eq!(two.pick(Some("@2")).unwrap().slot, 2);
+        // the single-slot unit: its own slot is the card as always, no identification needed
+        let single = Esim::new(Arc::new(Fake::default()));
+        assert_eq!(single.pick(Some("@1")).unwrap(), single.pick(None).unwrap());
+        // the body may carry it as a number or a string; an `eid` wins
+        assert_eq!(named(&json!({"slot": 2})).as_deref(), Some("@2"));
+        assert_eq!(named(&json!({"slot": "1"})).as_deref(), Some("@1"));
+        assert_eq!(named(&json!({"eid": "8904", "slot": 2})).as_deref(), Some("8904"));
+        assert_eq!(named(&json!({})), None);
+    }
+
+    fn switch_dual(f: Fake, eid: Option<&str>) -> (Value, Arc<Fake>, Esim) {
+        let fake = Arc::new(f);
+        let e = Esim::new(fake.clone());
+        identify(&e);
+        let body = match eid {
+            Some(x) => format!(r#"{{"iccid":"89852000000000000002","eid":"{x}"}}"#),
+            None => r#"{"iccid":"89852000000000000002"}"#.to_string(),
+        };
+        let (code, v) = e.switch(body.as_bytes(), Box::new(|| {}));
+        assert_eq!(code, 200, "{v}");
+        for _ in 0..500 {
+            let (_, j) = e.job();
+            if j["data"]["status"] != "running" {
+                return (j["data"].clone(), fake, e);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("switch never ended");
+    }
+
+    /// The invariant (§2): a reset, a stack restart or a reboot only when the target card is in
+    /// the data slot, and the reset names that slot.
+    fn invariant(f: &Fake, data_at_start: bool, slot: u8) {
+        let s = f.state.lock().unwrap();
+        let reset: Vec<_> = s.log.iter().filter(|l| l.contains("simreset")).collect();
+        let restart = s.log.iter().any(|l| l.contains("zte_topsw_mdm restart"));
+        if !data_at_start {
+            assert!(reset.is_empty() && !restart && !s.rebooted, "{:?}", s.log);
+        }
+        for r in reset {
+            assert_eq!(r.ends_with("simreset"), slot == 1, "{r}");
+            assert_eq!(r.ends_with(&format!("simreset {slot}")), slot != 1, "{r}");
+        }
+    }
+
+    #[test]
+    fn a_standby_slot_card_only_switches_on_the_card() {
+        let (j, fake, _) = switch_dual(u60g(), None);
+        assert_eq!((j["status"].as_str(), j["reason"].as_str()), (Some("done"), Some("inactive_slot")), "{j}");
+        invariant(&fake, false, 2);
+        let s = fake.state.lock().unwrap();
+        assert!(s.log.iter().any(|l| l == "lpac profile enable 89852000000000000002 UIM_SLOT=2"), "{:?}", s.log);
+        assert!(!s.log.iter().any(|l| l.starts_with("lpac") && !l.ends_with("UIM_SLOT=2")), "{:?}", s.log);
+        assert!(s.events.contains(&SwitchEvent::Leaving { target: "89852000000000000002".into(), slot: 2, data_slot: false }));
+    }
+
+    #[test]
+    fn a_data_slot_card_in_slot_2_resets_slot_2_and_waits_for_its_identity() {
+        let (j, fake, e) = switch_dual(Fake { data_slot: "2", ..u60g() }, Some(EID2));
+        assert_eq!(j["status"], "done", "{j}");
+        assert_eq!(j["reason"], "", "{j}");
+        invariant(&fake, true, 2);
+        let s = fake.state.lock().unwrap();
+        assert!(s.log.iter().any(|l| l.ends_with("simreset 2")), "{:?}", s.log);
+        assert!(s.events.contains(&SwitchEvent::Leaving { target: "89852000000000000002".into(), slot: 2, data_slot: true }));
+        assert_eq!(e.receipts.lock().unwrap().slot, 2);
+    }
+
+    #[test]
+    fn slot_2_is_the_data_slot_only_on_a_positive_read() {
+        for f in [
+            Fake { data_slot: "2", sim_info_broken: true, ..u60g() },
+            Fake { data_slot: "2", sim2_provision: "0", ..u60g() },
+            Fake { data_slot: "", ..u60g() },
+        ] {
+            let (j, fake, _) = switch_dual(f, Some(EID2));
+            assert_eq!(j["reason"], "inactive_slot", "{j}");
+            invariant(&fake, false, 2);
+        }
+    }
+
+    #[test]
+    fn the_data_slot_moving_during_the_card_step_stops_the_reset() {
+        // R7/D9: the eUICC is the data card when the switch starts; data moves to slot 1 while
+        // the card is busy, so nothing is reset, restarted or rebooted
+        let f = Fake { data_slot: "2", data_slot_after_enable: "1", converges: false, ..u60g() };
+        let (j, fake, _) = switch_dual(f, Some(EID2));
+        assert_eq!(j["reason"], "inactive_slot", "{j}");
+        let s = fake.state.lock().unwrap();
+        assert!(!s.log.iter().any(|l| l.contains("simreset") || l.contains("zte_topsw_mdm restart")), "{:?}", s.log);
+        assert!(!s.rebooted);
+        // and the same after a busy retry
+        drop(s);
+        let f = Fake { data_slot: "2", data_slot_after_enable: "1", busy: true, busy_for: 1, ..u60g() };
+        let (j, fake, _) = switch_dual(f, Some(EID2));
+        assert_eq!(j["reason"], "inactive_slot", "{j}");
+        assert!(!fake.state.lock().unwrap().rebooted);
+    }
+
+    #[test]
+    fn the_invariant_holds_across_scenarios() {
+        let cases = [
+            (Fake { data_slot: "2", ..u60g() }, true),
+            (Fake { data_slot: "2", converges: false, no_data: true, ..u60g() }, true),
+            (Fake { data_slot: "1", ..u60g() }, false),
+            (Fake { data_slot: "1", converges: false, ..u60g() }, false),
+            (Fake { data_slot: "2", sim2_provision: "0", converges: false, ..u60g() }, false),
+            (Fake { data_slot: "2", data_slot_after_enable: "1", converges: false, ..u60g() }, false),
+        ];
+        for (f, data) in cases {
+            let (_, fake, _) = switch_dual(f, Some(EID2));
+            invariant(&fake, data, 2);
+        }
+    }
+
+    #[test]
+    fn reads_and_writes_go_to_the_card_named() {
+        let fake = Arc::new(u60g());
+        let e = Esim::new(fake.clone());
+        identify(&e);
+        let (_, v) = e.profiles_of(None);
+        assert_eq!((v["data"]["slot"].as_i64(), v["data"]["eid"].as_str()), (Some(2), Some(EID2)), "{v}");
+        assert!(fake.state.lock().unwrap().log.iter().any(|l| l == "lpac profile list UIM_SLOT=2"));
+        // the write record names the card
+        e.delete(br#"{"iccid":"89852000000000000001"}"#);
+        let j = write_job(&e);
+        assert_eq!(j.status, "done", "{}", j.message);
+        assert!(fake.state.lock().unwrap().log.iter().any(|l| l == "lpac profile delete 89852000000000000001 UIM_SLOT=2"));
+        let rec = fake.state.lock().unwrap().records.last().cloned().unwrap();
+        assert_eq!((rec["eid"].as_str(), rec["slot"].as_u64()), (Some(EID2), Some(2)), "{rec}");
+        // single-slot answers keep their shape
+        let (_, v) = Esim::new(Arc::new(Fake::default())).profiles();
+        assert!(v["data"].get("slot").is_none() && v["data"].get("eid").is_none(), "{v}");
+    }
+
+    #[test]
+    fn an_interrupted_write_is_settled_on_its_own_card_only() {
+        // the record names the eUICC in slot 2: settled there
+        let f = u60g();
+        f.state.lock().unwrap().pending = Some(json!({"kind": "delete", "iccid": "89852000000000000007", "eid": EID2, "slot": 2}));
+        let fake = Arc::new(f);
+        let e = Esim::bare(fake.clone());
+        identify(&e);
+        e.settle_interrupted();
+        let j = write_job(&e);
+        assert_eq!(j.status, "done", "{}", j.message);
+        assert!(fake.state.lock().unwrap().log.iter().any(|l| l == "lpac profile list UIM_SLOT=2"));
+        assert!(fake.state.lock().unwrap().pending.is_none());
+        // its card is not here: no job, the record stays, a new write is refused
+        let f = Fake { slots: vec![(1, 1)], ..u60g() };
+        let w = json!({"kind": "delete", "iccid": "89852000000000000007", "eid": EID2, "slot": 2});
+        f.state.lock().unwrap().pending = Some(w.clone());
+        let fake = Arc::new(f);
+        let e = Esim::bare(fake.clone());
+        e.settle_interrupted();
+        for _ in 0..200 {
+            if fake.state.lock().unwrap().slept >= SETTLE_EVERY * LOCATE_TRIES {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!e.busy());
+        assert_eq!(fake.state.lock().unwrap().pending, Some(w));
+        assert_eq!(e.download(br#"{"code":"LPA:1$x$y"}"#).0, 409);
+    }
+
+    /// R5 (handed over by T3): an ICCID with the BCD filler F equals the one without; empty
+    /// equals nothing.
+    #[test]
+    fn iccids_compare_without_the_filler() {
+        assert!(iccid_eq("8985200000000000002F", "8985200000000000002"));
+        assert!(iccid_eq(" 8985200000000000002 ", "8985200000000000002f"));
+        assert!(!iccid_eq("", ""));
+        assert!(!iccid_eq("F", ""));
+        assert!(!iccid_eq("8985200000000000002", "8985200000000000003"));
+    }
+
+    #[test]
+    fn our_own_switch_giving_the_card_a_new_generation_is_not_another_card() {
+        // the enable gives the eUICC a new ICCID, the card table a new generation: still ours,
+        // so the reset, the stack restart and the wait all run
+        let (j, fake, e) = switch_dual(Fake { data_slot: "2", bump_on_enable: true, ..u60g() }, Some(EID2));
+        assert_eq!((j["status"].as_str(), j["reason"].as_str()), (Some("done"), Some("")), "{j}");
+        let s = fake.state.lock().unwrap();
+        assert!(s.log.iter().any(|l| l.ends_with("simreset 2")), "{:?}", s.log);
+        assert!(s.log.iter().any(|l| l.contains("zte_topsw_mdm restart")), "{:?}", s.log);
+        drop(s);
+        // and the card is still picked without naming it (its EID carried to the new generation)
+        let p = e.pick(None).unwrap();
+        assert_eq!((p.slot, p.generation, p.card.map(|c| c.1)), (2, 2, Some(EID2.to_string())));
+    }
+
+    #[test]
+    fn the_data_slot_moving_after_the_reset_stops_the_restart_and_the_reboot() {
+        let f = Fake { data_slot: "2", data_slot_after_reset: "1", converges: false, bump_on_enable: true, ..u60g() };
+        let (j, fake, _) = switch_dual(f, Some(EID2));
+        assert_eq!(j["reason"], "inactive_slot", "{j}");
+        let s = fake.state.lock().unwrap();
+        assert!(s.log.iter().any(|l| l.ends_with("simreset 2")));
+        assert!(!s.log.iter().any(|l| l.contains("zte_topsw_mdm restart")), "{:?}", s.log);
+        assert!(!s.rebooted);
+    }
+
+    #[test]
+    fn another_card_in_the_slot_stops_the_switch_steps() {
+        // a different eUICC turned up in the data slot mid-switch: its EID is not the target's
+        let fake = Arc::new(Fake { data_slot: "2", bump_on_enable: true, converges: false, ..u60g() });
+        let e = Esim::new(fake.clone());
+        identify(&e);
+        let eids = Arc::clone(&e.eids);
+        let h: &dyn Host = &*e.host;
+        eids.lock().unwrap().by_slot.insert(2, (1, Said::Found("89049000000000000000000000009999".into())));
+        assert!(!still_ours(h, &eids, 2, Some(EID2)));
+        eids.lock().unwrap().by_slot.insert(2, (1, Said::Found(EID2.into())));
+        assert!(still_ours(h, &eids, 2, Some(EID2)));
+        // not read yet for this generation: the slot still has a card, so it is not refused
+        eids.lock().unwrap().by_slot.insert(2, (0, Said::Found(EID2.into())));
+        assert!(still_ours(h, &eids, 2, Some(EID2)));
+        // the card is gone
+        let gone = Fake { slots: vec![(1, 1)], data_slot: "2", ..u60g() };
+        assert!(!still_ours(&gone, &eids, 2, Some(EID2)));
+    }
+
+    #[test]
+    fn eid_reads_are_paced_per_slot() {
+        let fake = Arc::new(Fake { eid_out: ["", ""], ..u60g() });
+        let e = Esim::new(fake.clone());
+        let probes = || fake.state.lock().unwrap().log.iter().filter(|l| l.contains("qmi_uim_probe eid 1")).count();
+        let wait = |e: &Esim| {
+            for _ in 0..400 {
+                if e.eids.lock().unwrap().reading.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert_eq!(e.eid_of_slot(1, 1), EidAnswer::Later);
+        wait(&e);
+        assert_eq!(e.eid_of_slot(1, 1), EidAnswer::Later);
+        wait(&e);
+        assert_eq!(probes(), 1, "not back to back");
+        // answers that say nothing: every EID_GAP, then every EID_SLOW
+        for _ in 0..EID_MISSES {
+            e.host.sleep(EID_GAP);
+            e.eid_of_slot(1, 1);
+            wait(&e);
+        }
+        let n = probes();
+        e.host.sleep(EID_GAP);
+        e.eid_of_slot(1, 1);
+        wait(&e);
+        assert_eq!(probes(), n, "slowed down");
+        e.host.sleep(EID_SLOW);
+        e.eid_of_slot(1, 1);
+        wait(&e);
+        assert_eq!(probes(), n + 1);
+    }
+
+    #[test]
+    fn a_named_card_must_be_the_one_here() {
+        // single-slot unit, card not identified yet: a named eid waits rather than guessing
+        let fake = Arc::new(Fake { slots: vec![(2, 1)], ..u60g() });
+        let e = Esim::new(fake.clone());
+        assert_eq!(e.pick(Some(EID2)).unwrap_err().0, 503);
+        identify(&e);
+        assert_eq!(e.pick(Some(EID2)).unwrap().slot, 2);
+        assert_eq!(e.pick(Some("89049000000000000000000000000001")).unwrap_err().0, 404);
+        assert_eq!(e.download(br#"{"code":"LPA:1$x$y","eid":"89049000000000000000000000000001"}"#).0, 404);
+    }
+
+    #[test]
+    fn the_data_slot_moving_while_identity_waits_stops_the_reboot() {
+        let f = Fake { data_slot: "2", data_slot_after_restart: "1", converges: false, no_data: true, bump_on_enable: true, ..u60g() };
+        let (j, fake, _) = switch_dual(f, Some(EID2));
+        assert_eq!(j["reason"], "inactive_slot", "{j}");
+        let s = fake.state.lock().unwrap();
+        assert!(s.log.iter().any(|l| l.contains("zte_topsw_mdm restart")));
+        assert!(!s.rebooted && s.noted_reboot.is_none(), "{:?}", s.log);
+    }
+
+    #[test]
+    fn the_start_receipt_round_waits_for_the_cards_and_goes_to_the_esim_card() {
+        let fake = Arc::new(u60g());
+        let e = Esim::new(fake.clone());
+        e.receipts_round();
+        assert!(!fake.state.lock().unwrap().log.iter().any(|l| l.starts_with("lpac notification")), "not before the cards are known");
+        assert!(e.receipts.lock().unwrap().next.is_some());
+        identify(&e);
+        e.receipts_round();
+        let s = fake.state.lock().unwrap();
+        assert!(s.log.iter().any(|l| l == "lpac notification list UIM_SLOT=2"), "{:?}", s.log);
+    }
+
+    // ---- the card lock fails closed (docs/designs/esim-card-guard.md, 1117-E2) ----
+
+    fn with_lock(l: FakeLock, f: Fake) -> Fake {
+        *f.lock.lock().unwrap() = l;
+        f
+    }
+
+    fn set_lock(f: &Fake, l: FakeLock) {
+        *f.lock.lock().unwrap() = l;
+    }
+
+    /// Calls that reached the card: lpac runs and probes.
+    fn card_calls(f: &Fake) -> usize {
+        f.state
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|l| l.starts_with("lpac ") || l.contains("qmi_uim_probe"))
+            .count()
+    }
+
+    /// The switch thread is through (`Ended` comes after its last record).
+    fn ended(f: &Fake) {
+        for _ in 0..400 {
+            if f.state
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .any(|e| matches!(e, SwitchEvent::Ended { .. }))
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the switch thread never ended");
+    }
+
+    fn temp_lock_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("esim-lock-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn lock_file_says_broken_or_taken() {
+        let d = temp_lock_dir("states");
+        let p = d.join("lock").to_string_lossy().into_owned();
+        let missing = d
+            .join("no-such-dir")
+            .join("lock")
+            .to_string_lossy()
+            .into_owned();
+        assert!(matches!(
+            lock_file(&missing, false),
+            Err(LockErr::Broken(_))
+        ));
+        let dir = d.to_string_lossy().into_owned();
+        assert!(
+            matches!(lock_file(&dir, false), Err(LockErr::Broken(_))),
+            "a directory where the lock goes"
+        );
+        let held = lock_file(&p, false).unwrap();
+        assert_eq!(lock_file(&p, false).err(), Some(LockErr::Taken));
+        assert_eq!(
+            probe_card_lock(&p),
+            Ok(()),
+            "held elsewhere is a working lock"
+        );
+        drop(held);
+        assert!(lock_file(&p, false).is_ok());
+        assert_eq!(probe_card_lock(&p), Ok(()));
+        assert!(probe_card_lock(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lock_file_waits_then_gets_it() {
+        let d = temp_lock_dir("wait");
+        let p = d.join("lock").to_string_lossy().into_owned();
+        let held = lock_file(&p, false).unwrap();
+        let t = Instant::now();
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let got = lock_file(&p, true);
+        assert!(got.is_ok(), "{:?}", got.err());
+        assert!(t.elapsed() >= Duration::from_millis(250), "it did wait");
+        other.join().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lock_file_wait_on_a_missing_dir_is_broken_at_once() {
+        let d = temp_lock_dir("gone");
+        let p = d
+            .join("no-such-dir")
+            .join("lock")
+            .to_string_lossy()
+            .into_owned();
+        let t = Instant::now();
+        assert!(matches!(lock_file(&p, true), Err(LockErr::Broken(_))));
+        assert!(
+            t.elapsed() < Duration::from_secs(1),
+            "no waiting on a lock that cannot work"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lock_loop_retries_eintr_on_both_paths() {
+        use std::fs::TryLockError;
+        let eintr = || TryLockError::Error(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        for wait in [true, false] {
+            let mut n = 0;
+            let r = lock_loop(
+                wait,
+                || {
+                    n += 1;
+                    if n == 1 {
+                        Err(eintr())
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| panic!("a signal is not a wait"),
+            );
+            assert_eq!((r, n), (Ok(()), 2), "wait={wait}");
+        }
+        // held elsewhere: waited for in LOCK_POLL steps, or Taken
+        let (mut n, mut slept) = (0, 0);
+        let r = lock_loop(
+            true,
+            || {
+                n += 1;
+                if n < 3 {
+                    Err(TryLockError::WouldBlock)
+                } else {
+                    Ok(())
+                }
+            },
+            |d| {
+                assert_eq!(d, LOCK_POLL);
+                slept += 1;
+            },
+        );
+        assert_eq!((r, slept), (Ok(()), 2));
+        assert_eq!(
+            lock_loop(
+                false,
+                || Err(TryLockError::WouldBlock),
+                |_| panic!("no wait")
+            ),
+            Err(LockErr::Taken)
+        );
+        // anything else is a broken lock
+        let denied = || {
+            Err(TryLockError::Error(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )))
+        };
+        assert!(matches!(
+            lock_loop(true, denied, |_| {}),
+            Err(LockErr::Broken(_))
+        ));
+    }
+
+    #[test]
+    fn the_card_lock_error_is_neither_busy_nor_transitional() {
+        for e in [
+            CARD_LOCK_ERR.to_owned(),
+            Refused::CardChanged(EID2.into()).message(2),
+            Refused::Unconfirmed.message(2),
+        ] {
+            assert!(!is_card_busy(&e) && !is_transitional(&e), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_broken_card_lock_refuses_every_write_and_runs_no_lpac() {
+        let lock409 = |(code, v): (u16, Value)| {
+            assert_eq!((code, v["error"].as_str()), (409, Some("card_lock")), "{v}")
+        };
+        let fake = Arc::new(with_lock(FakeLock::Broken, Fake::default()));
+        let e = Esim::new(fake.clone());
+        lock409(e.switch(br#"{"iccid":"89852000000000000002"}"#, Box::new(|| {})));
+        lock409(e.download(br#"{"code":"LPA:1$x$y"}"#));
+        lock409(e.delete(br#"{"iccid":"89852000000000000002"}"#));
+        lock409(e.nickname(br#"{"iccid":"89852000000000000002","nickname":"x"}"#));
+        lock409(e.notifications_process(b"{}"));
+        lock409(e.status());
+        assert_eq!(card_calls(&fake), 0, "{:?}", fake.state.lock().unwrap().log);
+        assert_eq!(e.job.lock().unwrap().status, "idle");
+        assert!(!e.busy());
+        {
+            let s = fake.state.lock().unwrap();
+            assert!(s.pending.is_none() && s.records.is_empty());
+        }
+        // reread: an off slot of a dual-slot unit
+        let fake = Arc::new(with_lock(
+            FakeLock::Broken,
+            Fake {
+                sim2_provision: "0",
+                ..u60g()
+            },
+        ));
+        let e = Esim::new(fake.clone());
+        lock409(e.reread(br#"{"slot":2}"#));
+        assert_eq!(card_calls(&fake), 0);
+        assert!(
+            e.reread_at.lock().unwrap().is_none(),
+            "no spacing for a reset that never ran"
+        );
+        assert!(!e.busy());
+    }
+
+    #[test]
+    fn a_broken_lock_before_pick_beats_two_unnamed_cards() {
+        let two = || Fake {
+            eid_out: [EID_OUT.replace("11223344", "11112222").leak(), EID_OUT],
+            ..u60g()
+        };
+        // not identified yet: pick alone would answer 503
+        let fake = Arc::new(with_lock(FakeLock::Broken, two()));
+        let e = Esim::new(fake.clone());
+        assert_eq!(
+            e.download(br#"{"code":"LPA:1$x$y"}"#).1["error"],
+            "card_lock"
+        );
+        // identified: pick alone would answer 400
+        let fake = Arc::new(two());
+        let e = Esim::new(fake.clone());
+        identify(&e);
+        set_lock(&fake, FakeLock::Broken);
+        let (code, v) = e.download(br#"{"code":"LPA:1$x$y"}"#);
+        assert_eq!((code, v["error"].as_str()), (409, Some("card_lock")), "{v}");
+        assert!(!fake
+            .state
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.starts_with("lpac ")));
+    }
+
+    #[test]
+    fn no_lpac_and_a_broken_lock_is_still_not_installed() {
+        let fake = Arc::new(with_lock(
+            FakeLock::Broken,
+            Fake {
+                not_installed: true,
+                ..Fake::default()
+            },
+        ));
+        let (code, v) = Esim::new(fake).status();
+        assert_eq!(
+            (code, v["data"]["installed"].as_bool()),
+            (200, Some(false)),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn a_broken_card_lock_serves_the_last_list() {
+        let fake = Arc::new(Fake::default());
+        let e = Esim::new(fake.clone());
+        let (_, before) = e.profiles();
+        assert!(before["data"]["profiles"].is_array(), "{before}");
+        set_lock(&fake, FakeLock::Broken);
+        let calls = card_calls(&fake);
+        let (code, v) = e.profiles();
+        assert_eq!((code, &v["data"]["stale"]), (200, &json!(true)), "{v}");
+        assert_eq!(v["data"]["profiles"], before["data"]["profiles"]);
+        assert!(e.notifications().1["data"].is_null());
+        assert_eq!(e.eid_of_slot(1, 0), EidAnswer::Later);
+        for _ in 0..400 {
+            if e.eids.lock().unwrap().reading.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(e.eid_known(1, 0), None);
+        assert_eq!(card_calls(&fake), calls, "nothing ran on the card");
+    }
+
+    #[test]
+    fn a_broken_card_lock_is_one_event_until_it_works_again() {
+        let fake = Arc::new(with_lock(FakeLock::Broken, Fake::default()));
+        let e = Arc::new(Esim::new(fake.clone()));
+        let readers: Vec<_> = (0..5)
+            .map(|i| {
+                let e = e.clone();
+                std::thread::spawn(move || {
+                    let _ = if i % 2 == 0 { e.profiles() } else { e.status() };
+                })
+            })
+            .collect();
+        for r in readers {
+            r.join().unwrap();
+        }
+        let events = || fake.state.lock().unwrap().lock_events.clone();
+        assert_eq!(events().len(), 1, "{:?}", events());
+        assert!(events()[0]
+            .as_deref()
+            .is_some_and(|w| w.contains("Read-only")));
+        // working again: a write goes through, nothing sticks
+        set_lock(&fake, FakeLock::Free);
+        e.download(br#"{"code":"LPA:1$x$y"}"#);
+        let j = write_job(&e);
+        assert_eq!(
+            (j.status.as_str(), j.message.as_str()),
+            ("done", "profile downloaded")
+        );
+        assert_eq!(events(), vec![events()[0].clone(), None]);
+        set_lock(&fake, FakeLock::Broken);
+        assert_eq!(e.status().0, 409);
+        assert_eq!(events().len(), 3);
+    }
+
+    #[test]
+    fn a_taken_card_lock_is_not_a_broken_one() {
+        let fake = Arc::new(Fake::default());
+        let e = Esim::new(fake.clone());
+        e.profiles();
+        set_lock(&fake, FakeLock::Taken);
+        assert_eq!(
+            e.profiles().1["data"]["stale"],
+            true,
+            "the last list while someone else has it"
+        );
+        e.download(br#"{"code":"LPA:1$x$y"}"#);
+        assert_eq!(
+            write_job(&e).status,
+            "done",
+            "a lock held elsewhere is waited for, not refused"
+        );
+        assert!(fake.state.lock().unwrap().lock_events.is_empty());
+    }
+
+    #[test]
+    fn a_lock_that_breaks_inside_a_download_sends_nothing_and_drops_the_record() {
+        const CODE: &str = "LPA:1$smdp.canary.example$CANARYMATCHID7781";
+        // fine until the write record is kept, broken at the write
+        let rule: fn(&FakeState) -> FakeLock = |s| {
+            if s.pending.is_some() {
+                FakeLock::Broken
+            } else {
+                FakeLock::Free
+            }
+        };
+        let fake = Arc::new(Fake {
+            lock_rule: Some(rule),
+            ..Fake::default()
+        });
+        let e = Esim::new(fake.clone());
+        assert_eq!(
+            e.download(json!({"code": CODE}).to_string().as_bytes()).0,
+            200
+        );
+        let j = write_job(&e);
+        assert_eq!(
+            (j.status.as_str(), j.reason.as_str()),
+            ("error", "card_lock"),
+            "{}",
+            j.message
+        );
+        assert!(!j.message.contains("unknown"), "{}", j.message);
+        let s = fake.state.lock().unwrap();
+        assert!(
+            !s.log.iter().any(|l| l.starts_with("lpac profile download")),
+            "{:?}",
+            s.log
+        );
+        assert!(s.pending.is_none(), "nothing was sent: no record left");
+        assert_eq!(s.records.len(), 1);
+        let seen = format!("{} {:?}", serde_json::to_string(&j).unwrap(), s.records);
+        assert!(!seen.contains("CANARYMATCHID7781"), "{seen}");
+    }
+
+    #[test]
+    fn a_broken_lock_at_start_keeps_the_interrupted_write() {
+        let f = with_lock(FakeLock::Broken, Fake::default());
+        f.state.lock().unwrap().pending =
+            Some(json!({"kind": "delete", "iccid": "89852000000000000002"}));
+        let fake = Arc::new(f);
+        let e = Esim::new(fake.clone());
+        let j = write_job(&e);
+        assert_eq!(j.status, "error");
+        assert!(j.message.contains("could not be read"), "{}", j.message);
+        assert!(
+            fake.state.lock().unwrap().pending.is_some(),
+            "kept for the next start"
+        );
+        assert_eq!(card_calls(&fake), 0);
+        assert!(!e.busy(), "the job slot is free again");
+        assert!(
+            fake.state.lock().unwrap().wakes.is_empty(),
+            "settling takes no wake lock"
+        );
+    }
+
+    #[test]
+    fn a_broken_lock_backs_the_receipt_round_off() {
+        let fake = Arc::new(with_lock(FakeLock::Broken, Fake::default()));
+        fake.state.lock().unwrap().notifs = vec![(1, "enable", "ok.example")];
+        let e = Esim::new(fake.clone());
+        due(&e);
+        assert_eq!(card_calls(&fake), 0);
+        assert!(!e.busy());
+        assert_eq!(fake.state.lock().unwrap().wakes, vec![true, false]);
+        let now = e.host.now();
+        let r = e.receipts.lock().unwrap();
+        assert_eq!(r.failed_rounds, 1);
+        assert_eq!(r.next, Some(now + RECEIPT_LADDER[0]));
+    }
+
+    #[test]
+    fn a_lock_lost_after_the_enable_does_not_reboot() {
+        let rule: fn(&FakeState) -> FakeLock = |s| {
+            if s.enables >= 1 {
+                FakeLock::Broken
+            } else {
+                FakeLock::Free
+            }
+        };
+        let (j, fake, e) = switch_on(Fake {
+            enable_works: true,
+            converges: true,
+            lock_rule: Some(rule),
+            ..Fake::default()
+        });
+        assert_eq!(
+            (j["status"].as_str(), j["reason"].as_str()),
+            (Some("done"), Some("card_lock")),
+            "{j}"
+        );
+        ended(&fake);
+        let s = fake.state.lock().unwrap();
+        assert!(
+            !s.log
+                .iter()
+                .any(|l| l.contains("simreset") || l.contains("zte_topsw_mdm restart")),
+            "{:?}",
+            s.log
+        );
+        assert!(!s.rebooted && s.noted_reboot.is_none());
+        assert_eq!(s.wakes.last(), Some(&false), "the wake lock is let go");
+        drop(s);
+        assert!(e.list.lock().unwrap().switched_at.is_some());
+        assert!(
+            e.eids.lock().unwrap().switched.is_some(),
+            "the card did take the profile"
+        );
+    }
+
+    #[test]
+    fn a_lock_back_by_the_reset_switches_as_usual() {
+        // broken for the read-back only (its tries), working again for the reset
+        let rule: fn(&FakeState) -> FakeLock = |s| {
+            if s.enables >= 1 && s.lock_broken_calls < READBACK_TRIES as u32 {
+                FakeLock::Broken
+            } else {
+                FakeLock::Free
+            }
+        };
+        let (j, fake, _) = switch_on(Fake {
+            enable_works: true,
+            converges: true,
+            lock_rule: Some(rule),
+            ..Fake::default()
+        });
+        assert_eq!(
+            (j["status"].as_str(), j["reason"].as_str()),
+            (Some("done"), Some("")),
+            "{j}"
+        );
+        let s = fake.state.lock().unwrap();
+        assert!(s.log.iter().any(|l| l.ends_with("simreset")), "{:?}", s.log);
+        assert!(s.log.iter().any(|l| l.contains("zte_topsw_mdm restart")));
+    }
+
+    #[test]
+    fn a_switch_with_the_lock_broken_at_the_enable() {
+        // the notification list before the enable is the last call that gets the lock
+        let rule: fn(&FakeState) -> FakeLock = |s| {
+            if s.log
+                .iter()
+                .any(|l| l.starts_with("lpac notification list"))
+            {
+                FakeLock::Broken
+            } else {
+                FakeLock::Free
+            }
+        };
+        let (j, fake, e) = switch_on(Fake {
+            enable_works: true,
+            converges: true,
+            lock_rule: Some(rule),
+            ..Fake::default()
+        });
+        assert_eq!(
+            (j["status"].as_str(), j["reason"].as_str()),
+            (Some("error"), Some("card_lock")),
+            "{j}"
+        );
+        ended(&fake);
+        assert_eq!(fake.state.lock().unwrap().enables, 0);
+        assert!(e.eids.lock().unwrap().switched.is_none());
+    }
+
+    // ---- writes check the card again under the lock (1128-M1) ----
+
+    const EID_C: &str = "89049000000000123456780099998888";
+    const EID_C_OUT: &str = "[open] channel=1 SW=9000\nEID=89049000000000123456780099998888\n";
+    const EID_D_OUT: &str = "EID=89049000000000123456780055556666\n";
+    const CANARY: &str = "LPA:1$smdp.canary.example$CANARYMATCHID7781";
+
+    #[test]
+    fn a_card_swapped_before_a_download_gets_nothing_sent() {
+        let fake = Arc::new(u60g());
+        let e = Esim::new(fake.clone());
+        identify(&e);
+        assert_eq!(e.profiles_of(None).0, 200);
+        assert!(
+            e.list.lock().unwrap().last.is_some(),
+            "slot 2's list cached"
+        );
+        // swapped right after the request picked its card; the card table is a generation on
+        fake.state.lock().unwrap().swap_at_list = Some(([PLAIN_OUT, EID_C_OUT], 5));
+        assert_eq!(
+            e.download(json!({"code": CANARY}).to_string().as_bytes()).0,
+            200
+        );
+        let j = write_job(&e);
+        assert_eq!(
+            (j.status.as_str(), j.reason.as_str()),
+            ("error", "card_changed"),
+            "{}",
+            j.message
+        );
+        {
+            let s = fake.state.lock().unwrap();
+            assert!(
+                !s.log.iter().any(|l| l.starts_with("lpac profile download")),
+                "{:?}",
+                s.log
+            );
+            assert!(s.pending.is_none());
+            let seen = format!("{} {:?}", serde_json::to_string(&j).unwrap(), s.records);
+            assert!(!seen.contains("CANARYMATCHID7781"), "{seen}");
+        }
+        // the card now there, for the slot's newest generation; the old card's list is gone
+        assert_eq!(
+            e.eids.lock().unwrap().by_slot.get(&2),
+            Some(&(6, Said::Found(EID_C.into())))
+        );
+        assert!(e.list.lock().unwrap().last.is_none());
+        assert_eq!(e.pick(Some(EID2)).unwrap_err().0, 404);
+        assert_eq!(e.pick(Some(EID_C)).unwrap().slot, 2);
+    }
+
+    #[test]
+    fn a_card_swapped_before_a_delete_is_left_alone() {
+        let fake = Arc::new(u60g());
+        let e = Esim::new(fake.clone());
+        identify(&e);
+        fake.state.lock().unwrap().swap_at_list = Some(([PLAIN_OUT, EID_C_OUT], 0));
+        assert_eq!(e.delete(br#"{"iccid":"89852000000000000001"}"#).0, 200);
+        let j = write_job(&e);
+        assert_eq!(
+            (j.status.as_str(), j.reason.as_str()),
+            ("error", "card_changed"),
+            "{}",
+            j.message
+        );
+        let s = fake.state.lock().unwrap();
+        assert!(
+            !s.log.iter().any(|l| l.starts_with("lpac profile delete")),
+            "{:?}",
+            s.log
+        );
+        assert!(s.pending.is_none());
+    }
+
+    #[test]
+    fn a_card_swapped_before_a_rename_is_a_409() {
+        let fake = Arc::new(u60g());
+        let e = Esim::new(fake.clone());
+        identify(&e);
+        fake.state.lock().unwrap().swap_at_list = Some(([PLAIN_OUT, EID_C_OUT], 0));
+        let (code, v) = e.nickname(br#"{"iccid":"89852000000000000001","nickname":"x"}"#);
+        assert_eq!(
+            (code, v["error"].as_str()),
+            (409, Some("card_changed")),
+            "{v}"
+        );
+        assert!(!fake
+            .state
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.starts_with("lpac profile nickname")));
+    }
+
+    #[test]
+    fn an_unreadable_eid_under_the_lock_is_not_a_mismatch() {
+        for out in ["", PLAIN_OUT] {
+            let fake = Arc::new(u60g());
+            let e = Esim::new(fake.clone());
+            identify(&e);
+            fake.state.lock().unwrap().eid_now = Some([PLAIN_OUT, out]);
+            let (code, v) = e.nickname(br#"{"iccid":"89852000000000000001","nickname":"x"}"#);
+            assert_eq!(
+                (code, v["error"].as_str()),
+                (503, Some("card_unconfirmed")),
+                "{v}"
+            );
+            e.download(json!({"code": CANARY}).to_string().as_bytes());
+            let j = write_job(&e);
+            assert_eq!(
+                (j.status.as_str(), j.reason.as_str()),
+                ("error", "card_unconfirmed"),
+                "{}",
+                j.message
+            );
+            assert!(!serde_json::to_string(&j)
+                .unwrap()
+                .contains("CANARYMATCHID7781"));
+            e.delete(br#"{"iccid":"89852000000000000001"}"#);
+            let j = write_job(&e);
+            assert_eq!(
+                (j.status.as_str(), j.reason.as_str()),
+                ("error", "card_unconfirmed"),
+                "{}",
+                j.message
+            );
+            {
+                let s = fake.state.lock().unwrap();
+                let wrote = |l: &&String| {
+                    [
+                        "lpac profile nickname",
+                        "lpac profile download",
+                        "lpac profile delete",
+                    ]
+                    .iter()
+                    .any(|w| l.starts_with(w))
+                };
+                assert!(!s.log.iter().any(|l| wrote(&l)), "{:?}", s.log);
+                assert!(s.pending.is_none());
+                assert!(!format!("{:?}", s.records).contains("CANARYMATCHID7781"));
+            }
+            assert_eq!(
+                e.eids.lock().unwrap().by_slot.get(&2),
+                Some(&(1, Said::Found(EID2.into()))),
+                "not a mismatch: the cache stays"
+            );
+        }
+    }
+
+    #[test]
+    fn the_eid_is_read_in_the_same_hold_as_the_write() {
+        let fake = Arc::new(u60g());
+        let e = Esim::new(fake.clone());
+        identify(&e);
+        let locks = fake.state.lock().unwrap().lock_calls;
+        e.download(br#"{"code":"LPA:1$x$y"}"#);
+        assert_eq!(write_job(&e).status, "done");
+        // the route's check, the list before, the write (its EID read included), the receipts'
+        // list: four, not five
+        assert_eq!(fake.state.lock().unwrap().lock_calls - locks, 4);
+        let log = fake.state.lock().unwrap().log.clone();
+        let i = log
+            .iter()
+            .rposition(|l| l == "sh /data/esim/qmi_uim_probe eid 2 2>&1")
+            .expect("the slot's EID read before the write");
+        assert!(
+            log[i + 1].starts_with("lpac profile download -a LPA:1$x$y")
+                && log[i + 1].ends_with("UIM_SLOT=2"),
+            "{:?}",
+            &log[i..]
+        );
+        assert_eq!(fake.most_on_card.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn single_slot_with_a_known_eid_is_checked_too() {
+        let fake = Arc::new(Fake {
+            eid_out: [EID_OUT, ""],
+            ..Fake::default()
+        });
+        let e = Esim::new(fake.clone());
+        read_eid(&e.host, &e.eids, &e.running, 1, 0);
+        assert_eq!(
+            e.pick(None).unwrap().card.map(|c| c.1),
+            Some(EID2.to_string())
+        );
+        fake.state.lock().unwrap().eid_now = Some([EID_C_OUT, ""]);
+        let body = br#"{"iccid":"89852000000000000002","nickname":"x"}"#;
+        let (code, v) = e.nickname(body);
+        assert_eq!(
+            (code, v["error"].as_str()),
+            (409, Some("card_changed")),
+            "{v}"
+        );
+        // the next write is checked against the card now there, and goes through
+        let (code, v) = e.nickname(body);
+        assert_eq!(code, 200, "{v}");
+        let s = fake.state.lock().unwrap();
+        assert_eq!(
+            s.log
+                .iter()
+                .filter(|l| l.contains("qmi_uim_probe eid 1"))
+                .count(),
+            3,
+            "{:?}",
+            s.log
+        );
+        assert_eq!(
+            s.log
+                .iter()
+                .filter(|l| l.starts_with("lpac profile nickname"))
+                .count(),
+            1
+        );
+        drop(s);
+        // a switch on the single-slot unit is checked too: another card again, no enable
+        fake.state.lock().unwrap().eid_now = Some([EID_D_OUT, ""]);
+        let (code, v) = e.switch(br#"{"iccid":"89852000000000000001"}"#, Box::new(|| {}));
+        assert_eq!(code, 200, "{v}");
+        ended(&fake);
+        assert_eq!(e.job().1["data"]["reason"], "card_changed");
+        assert_eq!(fake.state.lock().unwrap().enables, 0);
+    }
+
+    #[test]
+    fn without_a_known_eid_writes_run_as_before() {
+        let fake = fake_writing(None);
+        let e = Esim::new(fake.clone());
+        e.download(br#"{"code":"LPA:1$x$y"}"#);
+        assert_eq!(write_job(&e).message, "profile downloaded");
+        e.delete(br#"{"iccid":"89852000000000000002"}"#);
+        assert_eq!(write_job(&e).status, "done");
+        assert_eq!(
+            e.nickname(br#"{"iccid":"89852000000000000001","nickname":"x"}"#)
+                .0,
+            200
+        );
+        assert!(!fake
+            .state
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.contains("qmi_uim_probe eid")));
+    }
+
+    /// `f` (data on slot 2), its cards identified, `prepare` on its state, then a switch to the
+    /// second profile; back once the switch thread is through.
+    fn switch_after(f: Fake, prepare: impl FnOnce(&mut FakeState)) -> (Value, Arc<Fake>, Esim) {
+        let fake = Arc::new(f);
+        let e = Esim::new(fake.clone());
+        identify(&e);
+        prepare(&mut fake.state.lock().unwrap());
+        let (code, v) = e.switch(br#"{"iccid":"89852000000000000002"}"#, Box::new(|| {}));
+        assert_eq!(code, 200, "{v}");
+        ended(&fake);
+        let j = e.job().1["data"].clone();
+        (j, fake, e)
+    }
+
+    #[test]
+    fn a_card_swapped_before_the_enable_is_not_switched() {
+        let (j, fake, e) = switch_after(
+            Fake {
+                data_slot: "2",
+                ..u60g()
+            },
+            |s| s.eid_now = Some([PLAIN_OUT, EID_C_OUT]),
+        );
+        assert_eq!(
+            (j["status"].as_str(), j["reason"].as_str()),
+            (Some("error"), Some("card_changed")),
+            "{j}"
+        );
+        let s = fake.state.lock().unwrap();
+        assert_eq!(s.enables, 0);
+        assert!(
+            !s.log.iter().any(|l| l.contains("simreset")) && !s.rebooted,
+            "{:?}",
+            s.log
+        );
+        drop(s);
+        assert!(
+            e.eids.lock().unwrap().switched.is_none(),
+            "not our switch: no EID carried to the next card"
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_card_on_the_first_try_is_not_switched() {
+        let (j, fake, e) = switch_after(
+            Fake {
+                data_slot: "2",
+                ..u60g()
+            },
+            |s| s.eid_now = Some([PLAIN_OUT, ""]),
+        );
+        assert_eq!(
+            (j["status"].as_str(), j["reason"].as_str()),
+            (Some("error"), Some("card_unconfirmed")),
+            "{j}"
+        );
+        assert_eq!(fake.state.lock().unwrap().enables, 0);
+        assert!(e.eids.lock().unwrap().switched.is_none());
+    }
+
+    #[test]
+    fn a_card_swapped_during_busy_retries_ends_the_switch() {
+        let f = Fake {
+            data_slot: "2",
+            busy: true,
+            busy_for: 1,
+            ..u60g()
+        };
+        let (j, fake, e) = switch_after(f, |s| s.eid_script = [EID_OUT, EID_C_OUT].into());
+        assert_eq!(
+            (j["status"].as_str(), j["reason"].as_str()),
+            (Some("error"), Some("card_changed")),
+            "{j}"
+        );
+        assert_eq!(fake.state.lock().unwrap().enables, 1);
+        assert!(e.eids.lock().unwrap().switched.is_none());
+    }
+
+    #[test]
+    fn an_unconfirmed_round_in_busy_retries_waits_and_tries_again() {
+        let f = Fake {
+            data_slot: "2",
+            busy: true,
+            busy_for: 1,
+            ..u60g()
+        };
+        let (j, fake, _) = switch_after(f, |s| s.eid_script = [EID_OUT, "", EID_OUT].into());
+        assert_eq!(
+            (j["status"].as_str(), j["reason"].as_str()),
+            (Some("done"), Some("")),
+            "{j}"
+        );
+        assert_eq!(j["attempts"], 3, "{j}");
+        assert_eq!(
+            fake.state.lock().unwrap().enables,
+            2,
+            "nothing sent on the unconfirmed try"
+        );
+    }
+
+    #[test]
+    fn unconfirmed_until_the_busy_bound_is_card_unconfirmed() {
+        let f = Fake {
+            data_slot: "2",
+            busy: true,
+            ..u60g()
+        };
+        let (j, fake, _) = switch_after(f, |s| {
+            s.eid_script = [EID_OUT].into();
+            s.eid_now = Some([PLAIN_OUT, ""]);
+        });
+        assert_eq!(
+            (j["status"].as_str(), j["reason"].as_str()),
+            (Some("error"), Some("card_unconfirmed")),
+            "{j}"
+        );
+        assert!(j["attempts"].as_u64().unwrap() > 2, "{j}");
+        assert_eq!(
+            fake.state.lock().unwrap().enables,
+            1,
+            "nothing sent once the card could not be confirmed"
+        );
+    }
+
+    #[test]
+    fn unconfirmed_rounds_can_be_stopped() {
+        // each probe and lpac call takes 40 ms, so the waiting can be seen and stopped
+        let fake = Arc::new(Fake {
+            data_slot: "2",
+            busy: true,
+            lpac_ms: 40,
+            ..u60g()
+        });
+        let e = Esim::new(fake.clone());
+        identify(&e);
+        {
+            let mut s = fake.state.lock().unwrap();
+            s.eid_script = [EID_OUT].into();
+            s.eid_now = Some([PLAIN_OUT, ""]);
+        }
+        assert_eq!(
+            e.switch(br#"{"iccid":"89852000000000000002"}"#, Box::new(|| {}))
+                .0,
+            200
+        );
+        let mut stopped = false;
+        for _ in 0..1000 {
+            let j = e.job.lock().unwrap().clone();
+            if j.attempts >= 3 && j.message.starts_with("card busy") {
+                stopped = e.cancel().0 == 200;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            stopped,
+            "the skipped tries still say `card busy`, so cancel works"
+        );
+        ended(&fake);
+        let j = e.job().1["data"].clone();
+        assert_eq!(j["reason"], "cancelled");
+        assert!(
+            j["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("could not confirm")),
+            "the round's own words, wherever the cancel landed: {j}"
+        );
+    }
+
+    // ---- review round 1 ----
+
+    #[test]
+    fn a_card_swapped_after_a_switch_does_not_pass_its_eid_on() {
+        let fake = Arc::new(u60g());
+        let e = Esim::new(fake.clone());
+        identify(&e);
+        // a switch on slot 2 just now: its next generation would count as the same eUICC
+        e.eids.lock().unwrap().switched = Some((2, e.host.now()));
+        fake.state.lock().unwrap().eid_now = Some([PLAIN_OUT, EID_C_OUT]);
+        let (code, v) = e.nickname(br#"{"iccid":"89852000000000000001","nickname":"x"}"#);
+        assert_eq!(
+            (code, v["error"].as_str()),
+            (409, Some("card_changed")),
+            "{v}"
+        );
+        assert!(
+            e.eids.lock().unwrap().switched.is_none(),
+            "a card swapped by hand is not our switch"
+        );
+        // swapped again, the card table a generation on: card C's EID is not carried over
+        fake.state.lock().unwrap().gen_bump = 1;
+        assert_eq!(e.eid_known(2, 2), None);
+    }
+
+    #[test]
+    fn a_lock_broken_after_the_reread_check_frees_the_slot_and_keeps_no_spacing() {
+        // the route's check (the first try) finds it working, the reset's own hold does not
+        let rule: fn(&FakeState) -> FakeLock = |s| {
+            if s.lock_calls >= 2 {
+                FakeLock::Broken
+            } else {
+                FakeLock::Free
+            }
+        };
+        let fake = Arc::new(Fake {
+            sim2_provision: "0",
+            lock_rule: Some(rule),
+            ..u60g()
+        });
+        let e = Esim::new(fake.clone());
+        let (code, v) = e.reread(br#"{"slot":2}"#);
+        assert_eq!((code, v["error"].as_str()), (409, Some("card_lock")), "{v}");
+        assert!(!e.busy(), "the job slot is free again");
+        assert!(
+            e.reread_at.lock().unwrap().is_none(),
+            "no spacing for a reset that never ran"
+        );
+        assert!(!fake
+            .state
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.contains("simreset")));
+    }
+
+    #[test]
+    fn a_lock_that_breaks_inside_a_delete_sends_nothing_and_drops_the_record() {
+        // fine for the route's list, broken once the write record is kept
+        let rule: fn(&FakeState) -> FakeLock = |s| {
+            if s.pending.is_some() {
+                FakeLock::Broken
+            } else {
+                FakeLock::Free
+            }
+        };
+        let fake = Arc::new(Fake {
+            lock_rule: Some(rule),
+            ..Fake::default()
+        });
+        let e = Esim::new(fake.clone());
+        assert_eq!(e.delete(br#"{"iccid":"89852000000000000002"}"#).0, 200);
+        let j = write_job(&e);
+        assert_eq!(
+            (j.status.as_str(), j.reason.as_str()),
+            ("error", "card_lock"),
+            "{}",
+            j.message
+        );
+        let s = fake.state.lock().unwrap();
+        assert!(
+            !s.log.iter().any(|l| l.starts_with("lpac profile delete")),
+            "{:?}",
+            s.log
+        );
+        assert!(s.pending.is_none(), "nothing was sent: no record left");
+        assert_eq!(s.records.len(), 1);
+        assert_eq!(s.wakes, vec![true, false]);
+    }
+
+    #[test]
+    fn a_lock_broken_after_the_check_is_still_card_lock() {
+        // the route's check finds it working; the first card call (status, delete's list) does not
+        let rule: fn(&FakeState) -> FakeLock = |s| {
+            if s.lock_calls >= 2 {
+                FakeLock::Broken
+            } else {
+                FakeLock::Free
+            }
+        };
+        let e = Esim::new(Arc::new(Fake {
+            lock_rule: Some(rule),
+            ..Fake::default()
+        }));
+        let (code, v) = e.status();
+        assert_eq!((code, v["error"].as_str()), (409, Some("card_lock")), "{v}");
+        let fake = Arc::new(Fake {
+            lock_rule: Some(rule),
+            ..Fake::default()
+        });
+        let e = Esim::new(fake.clone());
+        let (code, v) = e.delete(br#"{"iccid":"89852000000000000002"}"#);
+        assert_eq!((code, v["error"].as_str()), (409, Some("card_lock")), "{v}");
+        assert_eq!(e.job.lock().unwrap().status, "idle");
+        assert!(fake.state.lock().unwrap().records.is_empty());
     }
 }
